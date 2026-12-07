@@ -158,10 +158,34 @@ def fixtures() -> None:
         print(f"ok   fixtures ({len(synthetic)} synthetic, {len(saved)} Word-saved{note})")
 
 
+def word_fixture_helpers() -> None:
+    """The Word fixture script's leak matcher, which runs only on Windows
+    with Word: a name part must match as a whole word, a path anywhere."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from word_fixture import holds
+
+    cases = [
+        ('<w:rFonts w:hAnsiTheme="minorHAnsi"/>', "Han", False),
+        ("<w:rPrChange/>", "Han", False),
+        ("<dc:creator>Alex Han</dc:creator>", "Han", True),
+        ('<w:ins w:author="Alex Han">', "Alex Han", True),
+        ("by 가나 on", "가나", True),
+        ("가나다", "가나", False),
+        ("x C:" + chr(92) + "Users" + chr(92) + "bob" + chr(92) + "a", "C:" + chr(92) + "Users" + chr(92) + "bob", True),
+        ("C:/Users/bob/a", "C:/Users/bob", True),
+    ]
+    wrong = [(text, needle) for text, needle, want in cases if holds(text, needle) != want]
+    if wrong:
+        fail(f"word fixture leak matcher: wrong on {wrong}")
+    else:
+        print(f"ok   word fixture leak matcher ({len(cases)} cases)")
+
+
 def main() -> int:
     run_cargo()
     cli_smoke()
     fixtures()
+    word_fixture_helpers()
     if errors:
         print(f"\n{len(errors)} check(s) failed")
         return 1
