@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use super::diff::{BlockPair, BlockRef, Change, Comparison, Status};
-use super::model::{Block, Document, Location, Revision, RevisionKind, Table};
+use super::model::{Block, Document, Location, Revision, RevisionKind, Table, TextBox, all_paragraphs};
 
 /// `inspect`: structure and counts, no document text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -19,10 +19,19 @@ pub struct Inspection {
     pub headings: usize,
     pub tables: usize,
     pub sections: usize,
+    /// Header and footer parts the sections name.
+    pub headers: usize,
+    pub footers: usize,
     pub footnotes: usize,
     pub endnotes: usize,
     pub comments: usize,
+    /// Pictures and text boxes in the body, table cells and text boxes
+    /// included.
     pub pictures: usize,
+    pub text_boxes: usize,
+    /// Fields in the body, and those of them whose results are computed.
+    pub fields: usize,
+    pub computed_fields: usize,
     pub tracked_changes: usize,
     pub macros: bool,
     /// Paragraph styles in use in the body, with their paragraph counts,
@@ -51,11 +60,16 @@ pub fn inspect(doc: &Document) -> Inspection {
         paragraphs: doc.paragraphs().count(),
         headings: doc.paragraphs().filter(|p| p.outline.is_some() && !p.text.trim().is_empty()).count(),
         tables: doc.tables().count(),
-        sections: doc.sections,
-        footnotes: doc.footnotes,
-        endnotes: doc.endnotes,
+        sections: doc.sections.len(),
+        headers: doc.headers.len(),
+        footers: doc.footers.len(),
+        footnotes: doc.footnotes.len(),
+        endnotes: doc.endnotes.len(),
         comments: doc.comments,
-        pictures: doc.pictures,
+        pictures: doc.body_pictures(),
+        text_boxes: doc.body_text_boxes(),
+        fields: doc.body_fields().0,
+        computed_fields: doc.body_fields().1,
         tracked_changes: doc.revisions.len(),
         macros: doc.macros,
         styles,
@@ -81,6 +95,13 @@ pub struct TextBlock {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<Vec<String>>>,
+    /// A paragraph's pictures, when it has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<usize>,
+    /// The text of each text box a paragraph anchors (its paragraphs
+    /// joined by newlines), when it anchors any. Not part of `text`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_boxes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -130,6 +151,9 @@ pub fn text(doc: &Document, filter: &TextFilter) -> Text {
                         level: level.map(|l| l + 1),
                         text: Some(p.text.clone()),
                         rows: None,
+                        pictures: (!p.pictures.is_empty()).then_some(p.pictures.len()),
+                        text_boxes: (!p.text_boxes.is_empty())
+                            .then(|| p.text_boxes.iter().map(text_box_text).collect()),
                     });
                 }
             }
@@ -146,12 +170,19 @@ pub fn text(doc: &Document, filter: &TextFilter) -> Text {
                         level: None,
                         text: None,
                         rows: Some(t.texts()),
+                        pictures: None,
+                        text_boxes: None,
                     });
                 }
             }
         }
     }
     Text { format: "docx", revisions: doc.view.as_str(), blocks }
+}
+
+/// A text box's paragraphs, joined by newlines.
+fn text_box_text(t: &TextBox) -> String {
+    all_paragraphs(&t.blocks).iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,10 +226,15 @@ pub fn inspect_listing(i: &Inspection) -> String {
         ("headings", i.headings),
         ("tables", i.tables),
         ("sections", i.sections),
+        ("headers", i.headers),
+        ("footers", i.footers),
         ("footnotes", i.footnotes),
         ("endnotes", i.endnotes),
         ("comments", i.comments),
         ("pictures", i.pictures),
+        ("text boxes", i.text_boxes),
+        ("fields", i.fields),
+        ("computed fields", i.computed_fields),
         ("tracked changes", i.tracked_changes),
     ];
     for (name, n) in rows {
@@ -224,6 +260,12 @@ pub fn text_listing(t: &Text) -> String {
         if let (Some(n), Some(text)) = (b.paragraph, &b.text) {
             let style = b.style.as_deref().map(|s| format!("[{s}] ")).unwrap_or_default();
             let _ = writeln!(out, "p{n:<5}{style}{}", one_line(text));
+            for t in b.text_boxes.iter().flatten() {
+                let _ = writeln!(out, "      [text box] {}", one_line(t));
+            }
+            if let Some(n) = b.pictures {
+                let _ = writeln!(out, "      [{n} picture{}]", if n == 1 { "" } else { "s" });
+            }
         }
         if let (Some(n), Some(rows)) = (b.table, &b.rows) {
             for (r, row) in rows.iter().enumerate() {
@@ -249,6 +291,10 @@ fn location(at: &Location) -> String {
         Location::Table { table, row, column: None } => format!("t{table}r{row}"),
         Location::WholeTable { table } => format!("t{table}"),
         Location::Section { section } => format!("s{section}"),
+        Location::Footnote { footnote } => format!("f{footnote}"),
+        Location::Endnote { endnote } => format!("e{endnote}"),
+        Location::Header { section, slot } => format!("s{section}.header.{}", slot.as_str()),
+        Location::Footer { section, slot } => format!("s{section}.footer.{}", slot.as_str()),
     }
 }
 
@@ -269,19 +315,37 @@ pub fn revisions_listing(r: &Revisions<'_>) -> String {
     out
 }
 
+/// Where a place is: `p3`, `t1r2c3`, `f2`, `s1.first`, with `x1` for a
+/// text box and `i2` for a picture.
 fn place_tag(p: &super::diff::Place) -> String {
     let mut s = String::new();
-    if let Some(n) = p.paragraph {
-        let _ = write!(s, "p{n}");
+    let parts = [
+        ("f", p.footnote),
+        ("e", p.endnote),
+        ("p", p.paragraph),
+        ("t", p.table),
+        ("r", p.row),
+        ("c", p.column),
+        ("s", p.section),
+    ];
+    for (letter, n) in parts {
+        if let Some(n) = n {
+            if letter == "p" && (p.footnote.is_some() || p.endnote.is_some()) {
+                // The paragraph referencing a note.
+                let _ = write!(s, "@p{n}");
+            } else {
+                let _ = write!(s, "{letter}{n}");
+            }
+        }
     }
-    if let Some(n) = p.table {
-        let _ = write!(s, "t{n}");
+    if let Some(slot) = p.slot {
+        let _ = write!(s, ".{slot}");
     }
-    if let Some(n) = p.row {
-        let _ = write!(s, "r{n}");
+    if let Some(n) = p.textbox {
+        let _ = write!(s, "x{n}");
     }
-    if let Some(n) = p.column {
-        let _ = write!(s, "c{n}");
+    if let Some(n) = p.picture {
+        let _ = write!(s, "i{n}");
     }
     s
 }
@@ -291,8 +355,8 @@ pub fn compare_listing(c: &Comparison) -> String {
     let b = &c.summary.blocks;
     let _ = writeln!(
         out,
-        "blocks: {} same, {} changed, {} only in base, {} only in other, {} moved; {} change(s) listed",
-        b.same, b.changed, b.only_base, b.only_other, b.moved, c.listed
+        "blocks: {} same, {} changed, {} only in base, {} only in other, {} moved; {} change(s) listed; {} computed",
+        b.same, b.changed, b.only_base, b.only_other, b.moved, c.listed, c.summary.computed
     );
     // With --all, every block pair first, then the changes.
     for pair in c.blocks.iter().flatten() {
@@ -330,11 +394,15 @@ fn change_listing(ch: &Change, out: &mut String) {
         let _ = write!(out, "  [{}]", ch.heading.join(" > "));
     }
     out.push('\n');
+    let shown = |p: &super::diff::Place| match &p.image {
+        Some(image) => format!("[image {image}]"),
+        None => one_line(&p.text),
+    };
     if let Some(p) = &ch.base {
-        let _ = writeln!(out, "  - {}", one_line(&p.text));
+        let _ = writeln!(out, "  - {}", shown(p));
     }
     if let Some(p) = &ch.other {
-        let _ = writeln!(out, "  + {}", one_line(&p.text));
+        let _ = writeln!(out, "  + {}", shown(p));
     }
 }
 

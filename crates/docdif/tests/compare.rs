@@ -6,7 +6,10 @@
 use docdif::docx::diff::{AlignMode, Change, CompareOptions, Comparison, Kind, Place, Status, StatusCounts, compare};
 use docdif::docx::model::{Block, Cell, Document, Paragraph, Row as TableRow, Table, View};
 use docdif::docx::read_bytes;
-use docdif_fixtures::{RawDocument, paragraph, styled, table, with_headings};
+use docdif_fixtures::{
+    DEFAULT_PAGE, HeaderType as Slot, RawDocument, field_runs, paragraph, picture_run, png, run as text_run, styled,
+    table, text_box_run, with_headings,
+};
 use std::fmt::Write as _;
 
 use proptest::prelude::*;
@@ -530,17 +533,48 @@ enum Gen {
     Paragraph(Vec<usize>),
     Heading(Vec<usize>),
     Table(Vec<Vec<Vec<usize>>>),
+    /// A paragraph with a footnote holding the second words.
+    Noted(Vec<usize>, Vec<usize>),
+    /// A paragraph with a picture, one of `COLOURS`.
+    Pictured(Vec<usize>, usize),
+    /// A paragraph with a text box holding the second words.
+    Boxed(Vec<usize>, Vec<usize>),
+    /// A paragraph with a cross-reference whose cached result is the number.
+    Fielded(Vec<usize>, usize),
 }
+
+const COLOURS: [[u8; 3]; 3] = [[200, 40, 40], [40, 200, 40], [40, 40, 200]];
 
 fn words(ws: &[usize]) -> String {
     ws.iter().map(|&w| WORDS[w % WORDS.len()]).collect::<Vec<_>>().join(" ")
 }
 
-fn xml(blocks: &[Gen]) -> String {
-    blocks
+/// The body XML and the footnotes it references, numbered in order.
+fn xml(blocks: &[Gen]) -> (String, Vec<String>) {
+    let mut notes = Vec::new();
+    let body = blocks
         .iter()
         .map(|b| match b {
             Gen::Paragraph(ws) => paragraph(&words(ws)),
+            Gen::Noted(ws, note) => {
+                notes.push(words(note));
+                format!(
+                    r#"<w:p>{}<w:r><w:footnoteReference w:id="{}"/></w:r></w:p>"#,
+                    text_run(&words(ws)),
+                    notes.len()
+                )
+            }
+            Gen::Pictured(ws, colour) => {
+                format!(
+                    "<w:p>{}{}</w:p>",
+                    text_run(&words(ws)),
+                    picture_run(&format!("rIdImg{}", colour % COLOURS.len()))
+                )
+            }
+            Gen::Boxed(ws, inner) => format!("<w:p>{}{}</w:p>", text_run(&words(ws)), text_box_run(&words(inner))),
+            Gen::Fielded(ws, n) => {
+                format!("<w:p>{}{}</w:p>", text_run(&words(ws)), field_runs(r"REF _Ref1 \h", &n.to_string()))
+            }
             Gen::Heading(ws) => styled("Heading2", &format!("{} {}", ws.len(), words(ws))),
             Gen::Table(rows) => {
                 let texts: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| words(c)).collect()).collect();
@@ -549,7 +583,8 @@ fn xml(blocks: &[Gen]) -> String {
                 table(&slices)
             }
         })
-        .collect()
+        .collect();
+    (body, notes)
 }
 
 fn gen_words() -> impl Strategy<Value = Vec<usize>> {
@@ -563,6 +598,10 @@ fn gen_block() -> impl Strategy<Value = Gen> {
         1 => (1..4usize, 1..5usize).prop_flat_map(|(cols, rows)| {
             prop::collection::vec(prop::collection::vec(gen_words(), cols), rows).prop_map(Gen::Table)
         }),
+        1 => (gen_words(), gen_words()).prop_map(|(a, b)| Gen::Noted(a, b)),
+        1 => (gen_words(), 0..COLOURS.len()).prop_map(|(a, c)| Gen::Pictured(a, c)),
+        1 => (gen_words(), gen_words()).prop_map(|(a, b)| Gen::Boxed(a, b)),
+        1 => (gen_words(), 0..4usize).prop_map(|(a, n)| Gen::Fielded(a, n)),
     ]
 }
 
@@ -576,6 +615,9 @@ enum Edit {
     Move(usize, usize),
     /// Swaps two columns of a table.
     Columns(usize, usize, usize),
+    /// Changes what hangs off a paragraph: a note's or text box's word,
+    /// a picture's colour, or a field's cached result.
+    Object(usize, usize),
 }
 
 fn gen_edit() -> impl Strategy<Value = Edit> {
@@ -585,6 +627,7 @@ fn gen_edit() -> impl Strategy<Value = Edit> {
         (any::<usize>(), any::<usize>(), 0..WORDS.len()).prop_map(|(at, k, w)| Edit::Word(at, k, w)),
         (any::<usize>(), any::<usize>()).prop_map(|(from, to)| Edit::Move(from, to)),
         (any::<usize>(), any::<usize>(), any::<usize>()).prop_map(|(at, x, y)| Edit::Columns(at, x, y)),
+        (any::<usize>(), 0..WORDS.len()).prop_map(|(at, w)| Edit::Object(at, w)),
     ]
 }
 
@@ -598,7 +641,12 @@ fn apply(blocks: &[Gen], edits: &[Edit]) -> Vec<Gen> {
             }
             Edit::Insert(at, b) => out.insert(at % (n + 1), b.clone()),
             Edit::Word(at, k, w) if n > 0 => match &mut out[at % n] {
-                Gen::Paragraph(ws) | Gen::Heading(ws) => {
+                Gen::Paragraph(ws)
+                | Gen::Heading(ws)
+                | Gen::Noted(ws, _)
+                | Gen::Pictured(ws, _)
+                | Gen::Boxed(ws, _)
+                | Gen::Fielded(ws, _) => {
                     let len = ws.len();
                     ws[k % len] = *w;
                 }
@@ -622,14 +670,46 @@ fn apply(blocks: &[Gen], edits: &[Edit]) -> Vec<Gen> {
                     }
                 }
             }
+            Edit::Object(at, w) if n > 0 => match &mut out[at % n] {
+                Gen::Noted(_, inner) | Gen::Boxed(_, inner) => inner[0] = *w,
+                Gen::Pictured(_, x) | Gen::Fielded(_, x) => *x = w % COLOURS.len(),
+                _ => {}
+            },
             _ => {}
         }
     }
     out
 }
 
-fn doc(blocks: &[Gen]) -> Document {
-    read(&with_headings(&xml(blocks)), View::Accept)
+/// What a generated document holds outside its body: its header's words
+/// and whether its section is landscape.
+#[derive(Debug, Clone)]
+struct Outside {
+    header: Vec<usize>,
+    landscape: bool,
+}
+
+fn gen_outside() -> impl Strategy<Value = Outside> {
+    (gen_words(), prop::bool::weighted(0.2)).prop_map(|(header, landscape)| Outside { header, landscape })
+}
+
+fn doc(blocks: &[Gen], outside: &Outside) -> Document {
+    let (body, notes) = xml(blocks);
+    let notes: Vec<(String, &str)> = notes.iter().enumerate().map(|(i, t)| ((i + 1).to_string(), t.as_str())).collect();
+    let notes: Vec<(&str, &str)> = notes.iter().map(|(i, t)| (i.as_str(), *t)).collect();
+    let page = if outside.landscape {
+        r#"<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>"#.to_owned()
+    } else {
+        DEFAULT_PAGE.to_owned()
+    };
+    let mut d = with_headings(&body)
+        .section(&page)
+        .footnotes(&docdif_fixtures::notes_xml("footnote", &notes))
+        .header(Slot::Default, &paragraph(&words(&outside.header)));
+    for (i, colour) in COLOURS.iter().enumerate() {
+        d = d.image("document.xml", &format!("rIdImg{i}"), &format!("image{i}.png"), &png(*colour));
+    }
+    read(&d, View::Accept)
 }
 
 /// A change as the mirror test compares it: id, kind, status, the base
@@ -652,12 +732,13 @@ fn mirrored(c: &Change) -> Seen {
     };
     let parts: Vec<&str> = c.id.split(':').collect();
     let swap = |s: &str| -> String {
-        // r1-2c3-4, r1-, c-2: each letter's two numbers change places.
+        // r1-2c3-4, r1-, c-2, i1-2, x-1: each letter's two numbers change
+        // places.
         let mut out = String::new();
         let mut rest = s;
-        while let Some(letter) = rest.chars().next().filter(|l| *l == 'r' || *l == 'c') {
+        while let Some(letter) = rest.chars().next().filter(|l| ['r', 'c', 'i', 'x'].contains(l)) {
             let body = &rest[1..];
-            let end = body.find(['r', 'c']).unwrap_or(body.len());
+            let end = body.find(['r', 'c', 'i', 'x']).unwrap_or(body.len());
             let (pair, next) = body.split_at(end);
             let (x, y) = pair.split_once('-').expect("a row or column pair");
             write!(out, "{letter}{y}-{x}").unwrap();
@@ -678,22 +759,29 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
     #[test]
-    fn a_document_against_itself_shows_nothing(blocks in prop::collection::vec(gen_block(), 0..12)) {
-        let d = doc(&blocks);
+    fn a_document_against_itself_shows_nothing(
+        blocks in prop::collection::vec(gen_block(), 0..12),
+        outside in gen_outside(),
+    ) {
+        let d = doc(&blocks, &outside);
         let result = run(&d, &d);
         prop_assert!(result.changes.is_empty(), "{:#?}", result.changes);
         // Generated paragraphs are never blank, so every block pairs with itself.
         prop_assert_eq!(result.summary.blocks.same, d.body.len());
+        prop_assert_eq!(result.summary.computed, 0);
     }
 
     #[test]
     fn swapping_the_files_mirrors_the_result(
         blocks in prop::collection::vec(gen_block(), 0..12),
         edits in prop::collection::vec(gen_edit(), 0..5),
+        outside in (gen_outside(), gen_outside()),
     ) {
-        let (a, b) = (doc(&blocks), doc(&apply(&blocks, &edits)));
+        let (a, b) = (doc(&blocks, &outside.0), doc(&apply(&blocks, &edits), &outside.1));
         let (ab, ba) = (run(&a, &b), run(&b, &a));
         prop_assert_eq!(&ba.summary.blocks, &mirror_counts(&ab.summary.blocks));
+        prop_assert_eq!(ba.summary.computed, ab.summary.computed);
+        prop_assert_eq!(&ba.summary.changes, &ab.summary.changes);
         let mut forward: Vec<_> = ab.changes.iter().map(mirrored).collect();
         let mut backward: Vec<Seen> = ba.changes.iter().map(seen).collect();
         let key = |x: &Seen| x.0.clone();

@@ -4,8 +4,10 @@
 shipped as a standalone executable. [README.md](README.md) owns commands
 and building; [PLAN.md](PLAN.md) owns the design decisions and milestones.
 This file describes what exists now and the boundaries new code must
-respect. As of M1 docdif reads a Word document's body (paragraphs and
-tables, tracked changes in either view) and compares two bodies.
+respect. As of M2 docdif reads a Word document's body (paragraphs and
+tables, tracked changes in either view), footnotes and endnotes, headers
+and footers, text boxes, pictures, fields, and sections, and compares two
+documents across all of them.
 
 ## Boundaries
 
@@ -20,18 +22,47 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   - [reader.rs](crates/docdif/src/docx/reader.rs): the package into the
     model, resolving tracked changes into one view as it reads (accept
     keeps insertions and move targets, reject keeps deletions and move
-    sources; a paragraph mark removed in the view joins two paragraphs);
+    sources; a paragraph mark removed in the view joins two paragraphs).
+    Notes, headers, and footers are read as stories of blocks, each
+    header or footer part once, in the order sections first name it. A
+    text box (the first `mc:Choice`, or a VML fallback only when there is
+    no choice) and a picture (by an FNV-1a hash of its image part, or a
+    linked picture by its target) hang off the paragraph that holds them,
+    outside its text. A field keeps its instruction; the result of a
+    computed field (`COMPUTED_FIELDS`: page numbers, tables of contents,
+    cross-references, dates) is recorded as a computed range of the text.
+    A field's structure is read as written in both views; a field nested
+    in another's instruction belongs to that instruction; a field that
+    never ends is read as no field (the story is read again without it).
+    A section break or a note goes with a paragraph mark or reference
+    removed in the view.
+    Charts, SmartArt, embedded objects, other shapes, comments, and macros
+    are counted for the `not_compared` warning;
   - [model.rs](crates/docdif/src/docx/model.rs): the immutable document:
-    blocks (paragraphs, tables of rows of cells of blocks), sections,
-    styles with outline levels, revisions with their location, counts of
-    content not compared, and reader warnings;
+    blocks (paragraphs, tables of rows of cells of blocks), sections with
+    their page setup and header and footer slots, header and footer
+    stories, notes, styles with outline levels, revisions with their
+    location (body, note, or header and footer), counts of content not
+    compared, and reader warnings. `Paragraph::content` is the text with
+    each computed result replaced by its field's instruction, which is
+    what comparison sees;
   - [diff.rs](crates/docdif/src/docx/diff.rs): body comparison. Blocks
     align as one sequence keyed by heading text with typed labels (제3조,
     1.1, (a)) dropped; paired tables align columns, then rows by their
     cells in aligned columns (so a column reorder is one moved column),
     then cells;
-    changed text carries word marks. Each pairing runs in a fixed
-    orientation and is turned round, so swapping inputs mirrors the result;
+    changed text carries word marks. A pair whose content is equal but
+    whose text differs (only computed results changed) counts under
+    `summary.computed` and is not listed (cells, text boxes, notes,
+    headers, and footers too). Pictures and text boxes compare on paired
+    paragraphs and cells, and are listed with a block, row, column, or
+    cell only one file has; notes pair through references in
+    paired paragraphs, cells, and text boxes, then by content; headers and footers by section
+    and type in use; sections by index. Ids are built from locations
+    (`body:p3:p3:i1-1`, `note:f1:f1:note`,
+    `header:s1.default:s1.default:header`, `section:s2:s2:section`), never
+    from text. Each pairing runs in a fixed orientation and is turned
+    round, so swapping inputs mirrors the result;
   - [views.rs](crates/docdif/src/docx/views.rs): the `inspect`, `text`,
     and `revisions` results and every command's `--format text` listing.
 
@@ -50,10 +81,10 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 
   All five were copied from pptdif at `4403b1b` (which took them from
   xldif at `8b272fd`) and say so in their headers; only their wording was
-  changed to name Word documents, and the M0 review fixes marked "Not in
-  pptdif" (listed in [TODO.md](TODO.md) for the siblings). Parts M2 will
-  read still leave some of `package` and `xml` unused, hence their
-  `dead_code` allowances in `lib.rs`.
+  changed to name Word documents, and the review fixes marked "Not in
+  pptdif" (listed in [TODO.md](TODO.md) for the siblings). Some of
+  `package` and `xml` is still unused, hence their `dead_code`
+  allowances in `lib.rs`.
 - [`crates/docdif-cli`](crates/docdif-cli/src/main.rs) parses arguments
   (clap), runs one command, and writes one stdout document
   ([envelope.rs](crates/docdif-cli/src/envelope.rs)). It will own the one
@@ -95,7 +126,9 @@ Contract version 1, shared in shape with xldif and pptdif:
 
 - One newline-terminated document on stdout per invocation: the JSON
   envelope `{ok, command, result, warnings, error, metadata}`, or plain
-  text for help, `--version`, and `--format text`. stderr stays empty, even on a panic.
+  text for help, `--version`, and `--format text`. stderr stays empty,
+  even on a panic; a command runs on a 16 MB stack, so input nested up to
+  the parser's depth limit cannot overflow it.
 - `ok` is true exactly when the exit status is 0. Exit 1 is a failure, 2 an
   invalid invocation (`error.code` `invalid_invocation`).
 - `metadata` is `{tool: "docdif", version, contract: "1"}`.
@@ -107,6 +140,12 @@ Contract version 1, shared in shape with xldif and pptdif:
   `output_exists`, `io_error`, `format_mismatch`, `invalid_invocation`,
   `internal_error`; `word_failed` arrives with the Word converter.
 - `--format text` prints a plain listing instead of the envelope.
+- M2 added fields without a contract change: `compare`'s
+  `summary.computed`, the kinds `note`, `header`, `footer`, `picture`,
+  `textbox`, and `section` (also for `--kind`), and places with
+  `footnote`, `endnote`, `section`, `type`, `textbox`, `picture`, and
+  `image`; `inspect`'s `headers`, `footers`, `textBoxes`, `fields`, and
+  `computedFields`; and `text`'s per-block `pictures` and `textBoxes`.
 - `compare -o FILE` writes the result alone (indented JSON, or the text
   listing) to the file, and stdout carries the envelope with a summary
   and the output path as given. The output is never an input, even with

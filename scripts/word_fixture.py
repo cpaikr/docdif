@@ -9,10 +9,13 @@ Every word in them is invented. Word builds each document from nothing:
 - `word-saved.docx`: headings, a multilevel numbered clause list in English
   and Korean, a table with a merged cell, a footnote and an endnote, a
   default and a first-page header and footer, PAGE and DATE fields, a table
-  of contents, a cross-reference, and a second section in landscape.
+  of contents, a cross-reference, a text box anchored at the
+  cross-reference's paragraph, an inline picture (a tiny PNG the script
+  draws), and a second section in landscape.
 - `word-tracked.docx`: the same document with tracked changes made on top
   of it: an inserted word, a deleted sentence, a deleted paragraph mark, a
-  moved paragraph, an inserted table row, and a formatting change.
+  moved paragraph, an inserted table row, a formatting change, and a word
+  inserted in the text box.
 
 They exist because a file-format fact counts as verified only once it has
 been seen in a file Word saved (PLAN.md, "Unverified facts"). The files are
@@ -25,14 +28,17 @@ appears anywhere in a file.
 
 from __future__ import annotations
 
+import csv
 import getpass
 import io
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from urllib.parse import quote
 
@@ -49,6 +55,7 @@ WD_LINE = 5
 WD_EXTEND = 1
 WD_COLLAPSE_END = 0
 WD_COLLAPSE_START = 1
+WD_RELOCATE_UP = 0
 WD_SECTION_BREAK_NEXT_PAGE = 2
 WD_ORIENT_LANDSCAPE = 1
 WD_HEADER_FOOTER_PRIMARY = 1
@@ -62,6 +69,8 @@ WD_LIST_APPLY_TO_WHOLE_LIST = 0
 WD_STYLE_HEADING_1 = -2
 WD_STYLE_HEADING_2 = -3
 WD_STYLE_NORMAL = -1
+MSO_TEXT_ORIENTATION_HORIZONTAL = 1
+TEXT_BOX = "Courier route: north gate"
 
 # The document's paragraphs, in order: (style, text). Numbered clauses are
 # given apart so the list can be applied to them.
@@ -98,8 +107,20 @@ def add_paragraph(doc, text: str, style: int = WD_STYLE_NORMAL):
     return para
 
 
-def build(doc, notes: list[str]) -> None:
-    """Fills an empty document."""
+def png(path: Path) -> None:
+    """Writes a 4x4 PNG of two invented colours, for the inline picture."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\0" + b"".join(bytes([40, 90, 160] if (x + y) % 2 else [230, 200, 60]) for x in range(4)) for y in range(4))
+    header = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def build(doc, notes: list[str], work: Path) -> None:
+    """Fills an empty document. `work` is the neutral folder the picture is
+    drawn in."""
     set_text(doc.Paragraphs(1), TITLE, WD_STYLE_HEADING_1)
 
     # A place for the table of contents, filled in once the headings exist.
@@ -122,10 +143,14 @@ def build(doc, notes: list[str]) -> None:
     # A footnote on the fees sentence and an endnote on the term.
     fee_sentence = doc.Paragraphs(first + 4).Range
     fee_sentence.MoveEnd(1, -1)
-    doc.Footnotes.Add(Range=fee_sentence.Characters.Last, Text="Fees exclude tax.")
+    # The Text argument of Add leaves the note empty (observed 2026-12-08),
+    # so the text is set on the note's range.
+    note = doc.Footnotes.Add(Range=fee_sentence.Characters.Last)
+    note.Range.Text = "Fees exclude tax."
     term = doc.Paragraphs(first + 7).Range
     term.MoveEnd(1, -1)
-    doc.Endnotes.Add(Range=term.Characters.Last, Text="서명일은 마지막 당사자가 서명한 날로 한다.")
+    note = doc.Endnotes.Add(Range=term.Characters.Last)
+    note.Range.Text = "서명일은 마지막 당사자가 서명한 날로 한다."
 
     # The fee table, with the last row's first two cells merged.
     p = add_paragraph(doc, "")
@@ -148,12 +173,22 @@ def build(doc, notes: list[str]) -> None:
     except Exception as e:  # noqa: BLE001 - a missing feature is a note, not a failure
         notes.append(f"no cross-reference: {e}")
 
+    # A text box anchored at the cross-reference's paragraph.
+    box = doc.Shapes.AddTextbox(MSO_TEXT_ORIENTATION_HORIZONTAL, 300, 100, 160, 40, doc.Paragraphs.Last.Range)
+    box.TextFrame.TextRange.Text = TEXT_BOX
+
     # A second section in landscape, broken in a paragraph of its own.
     end = add_paragraph(doc, "").Range
     end.Collapse(WD_COLLAPSE_START)
     end.InsertBreak(WD_SECTION_BREAK_NEXT_PAGE)
     doc.Sections(2).PageSetup.Orientation = WD_ORIENT_LANDSCAPE
-    add_paragraph(doc, "Schedule: the volumes in scope are listed by shelf mark.")
+    schedule = add_paragraph(doc, "Schedule: the volumes in scope are listed by shelf mark. ").Range
+    # An inline picture at the end of the schedule paragraph, embedded.
+    schedule.MoveEnd(1, -1)
+    schedule.Collapse(WD_COLLAPSE_END)
+    picture = work / "swatch.png"
+    png(picture)
+    doc.InlineShapes.AddPicture(str(picture), False, True, schedule)
 
     # Headers and footers: a distinct first page in section 1, a page
     # number and a date in the primary footer.
@@ -198,13 +233,12 @@ def track(doc, notes: list[str]) -> None:
     r.Start = r.End - 1
     r.Delete()
 
-    # A moved paragraph: the notice sentence moves above the term.
+    # A moved paragraph: the notice sentence moves up, above the term.
+    # Relocate moves it without the clipboard, which a Word started without
+    # a desktop session may not reach (observed 2026-12-08), and Word
+    # tracks it as a move.
     try:
-        source = find("서면으로 통지").Range
-        target = find("1년으로 한다").Range
-        source.Cut()
-        target.Collapse(1)
-        target.Paste()
+        find("서면으로 통지").Range.Relocate(WD_RELOCATE_UP)
     except Exception as e:  # noqa: BLE001
         notes.append(f"no move: {e}")
 
@@ -212,40 +246,113 @@ def track(doc, notes: list[str]) -> None:
     table = doc.Tables(1)
     row = table.Rows.Add()
     row.Cells(1).Range.Text = "Labels"
+    # A word inserted in the text box.
+    r = next(s for s in doc.Shapes if s.TextFrame.HasText).TextFrame.TextRange
+    r.Find.Execute("north")
+    r.Collapse(WD_COLLAPSE_START)
+    r.InsertBefore("main ")
     # The heading itself, not its table-of-contents entry.
     next(p for p in doc.Paragraphs if p.Range.Text == "Scope of work\r").Range.Font.Bold = True
 
 
-def office_user_name() -> str:
-    """The name Office signs documents and comments with."""
+USER_INFO = r"Software\Microsoft\Office\Common\UserInfo"
+USER_VALUES = ("UserName", "UserInitials")
+
+
+def office_user_info() -> dict[str, tuple[object, int] | None] | None:
+    """The name and initials Office signs with, as the registry holds them:
+    each value with its type, or None when absent; None when the key is."""
     import winreg
 
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Office\Common\UserInfo") as key:
-            return str(winreg.QueryValueEx(key, "UserName")[0])
-    except OSError:
-        return ""
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, USER_INFO)
+    except FileNotFoundError:
+        return None
+    out: dict[str, tuple[object, int] | None] = {}
+    with key:
+        for name in USER_VALUES:
+            try:
+                out[name] = winreg.QueryValueEx(key, name)
+            except FileNotFoundError:
+                out[name] = None
+    return out
 
 
-def set_office_user_name(name: str) -> None:
-    """Writes back the local name Office signs with."""
+def restore_office_user_info(saved: dict[str, tuple[object, int] | None] | None) -> None:
+    """Puts back what `office_user_info` read: each value with its type, or
+    absent, and the key itself absent when it was."""
     import winreg
 
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Office\Common\UserInfo") as key:
-        winreg.SetValueEx(key, "UserName", 0, winreg.REG_SZ, name)
+    if saved is None:
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, USER_INFO)
+        except FileNotFoundError:
+            pass
+        return
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, USER_INFO) as key:
+        for name, entry in saved.items():
+            if entry is None:
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+            else:
+                value, kind = entry
+                winreg.SetValueEx(key, name, 0, kind, value)
 
 
-def personal_strings(user_names: list[str]) -> list[str]:
-    """The names a file must not carry: the account, its home folder, the
-    machine, and the names Office signs with (whole and in parts)."""
+def word_pids() -> set[int]:
+    """The running Word processes."""
+    import subprocess
+
+    listed = subprocess.run(
+        ["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq WINWORD.EXE"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    return {int(row[1]) for row in csv.reader(io.StringIO(listed)) if len(row) > 1 and row[1].isdigit()}
+
+
+def wait_for_exit(pids: set[int], seconds: float = 60) -> set[int]:
+    """Waits for processes to end, so nothing they write on quitting comes
+    after what the script restores. Returns those still running when the
+    wait ran out."""
+    import win32api
+    import win32con
+    import win32event
+
+    running: set[int] = set()
+    for pid in pids:
+        try:
+            handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+        except Exception:  # noqa: BLE001 - it has already ended
+            continue
+        try:
+            if win32event.WaitForSingleObject(handle, int(seconds * 1000)) != win32event.WAIT_OBJECT_0:
+                running.add(pid)
+        finally:
+            win32api.CloseHandle(handle)
+    return running
+
+
+def personal_strings(user_names: list[str]) -> dict[str, str]:
+    """The names a file must not carry, each with what it is: the account,
+    its home folder, the machine, and the names Office signs with (whole
+    and in parts)."""
     home = Path.home()
-    found = {getpass.getuser(), home.name, str(home), os.environ.get("USERDOMAIN", ""), os.environ.get("COMPUTERNAME", "")}
-    # The home folder as Office may also write it: in a URL or file URI.
-    found |= {home.as_posix(), quote(home.as_posix())}
+    found: dict[str, str] = {}
+
+    def add(category: str, *names: str) -> None:
+        for name in names:
+            found.setdefault(name, category)
+
+    add("account name", getpass.getuser())
+    # The home folder, also as Office may write it: in a URL or file URI.
+    add("home folder", home.name, str(home), home.as_posix(), quote(home.as_posix()))
+    add("machine name", os.environ.get("USERDOMAIN", ""), os.environ.get("COMPUTERNAME", ""))
     for name in user_names:
-        found |= {name, *name.replace(",", " ").split()}
+        add("user name", name, *name.replace(",", " ").split())
     # "user" as an account name would match `userId` in many files.
-    return sorted(s for s in found if len(s) >= 2 and s.lower() not in {"user", "users"})
+    return {s: c for s, c in sorted(found.items()) if len(s) >= 2 and s.lower() not in {"user", "users"}}
 
 
 def holds(text: str, needle: str) -> bool:
@@ -263,9 +370,10 @@ SIGNATURE = re.compile(rb"<(?:\w+:)?(creator|lastModifiedBy)>\s*([^<\s][^<]*)</"
 PRESENCE = re.compile(rb'providerId="(?!None")[^"]+"')
 
 
-def leaks(label: str, data: bytes, needles: list[str]) -> list[str]:
+def leaks(label: str, data: bytes, needles: dict[str, str]) -> list[str]:
     """Personal names in a package and in every package embedded in it, and
-    any author or last editor recorded at all."""
+    any author or last editor recorded at all. Only what a name is (its
+    category in `needles`) is reported, never the name."""
     out = []
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         for name in z.namelist():
@@ -276,7 +384,7 @@ def leaks(label: str, data: bytes, needles: list[str]) -> list[str]:
                 continue
             for form in ("utf-8", "utf-16-le"):
                 text = member.decode(form, errors="ignore")
-                out += [f"{where} holds {n!r}" for n in needles if holds(text, n)]
+                out += [f"{where} holds the {what}" for n, what in needles.items() if holds(text, n)]
             # Only the field's name is printed, never its value.
             out += [f"{where} records a {m.group(1).decode()}" for m in SIGNATURE.finditer(member)]
             out += [f"{where} records a signed-in account" for _ in PRESENCE.finditer(member)]
@@ -297,25 +405,28 @@ def main() -> int:
 def save(app, saved: Path, tracked: bool, notes: list[str]) -> None:
     doc = app.Documents.Add()
     try:
-        build(doc, notes)
+        build(doc, notes, saved.parent)
         if tracked:
             # Revisions carry an author: an invented one, never the user.
             # Word signs revisions with the signed-in Office account unless
-            # told to use its local user name; every setting touched is
-            # restored before Word quits. Setting UserName writes the local
-            # name to the registry, and Word also keeps its own copy in its
-            # settings, written when it quits (observed 2026-12-07), so the
-            # name is set back in Word as well as in the registry.
-            word_name, local_name = app.UserName, office_user_name()
+            # told to use its local user information. With that on, the
+            # local name and initials are read and later set back, so Word's
+            # own copy, which it writes to the registry when it quits
+            # (observed 2026-12-07), is the one it started with; only then
+            # is the setting restored. `write` puts the registry back as it
+            # was once Word has quit.
             local_info = app.Options.UseLocalUserInfo
             app.Options.UseLocalUserInfo = True
-            app.UserName = "Reviewer"
             try:
-                track(doc, notes)
+                name, initials = app.UserName, app.UserInitials
+                app.UserName = "Reviewer"
+                try:
+                    track(doc, notes)
+                finally:
+                    app.UserName = name
+                    app.UserInitials = initials
             finally:
-                app.UserName = word_name
                 app.Options.UseLocalUserInfo = local_info
-                set_office_user_name(local_name)
         # Removes the author and last editor, and renames most revision
         # authors to "Author" (observed 2026-12-07); the leak check below
         # decides whether anything personal is left.
@@ -328,10 +439,17 @@ def save(app, saved: Path, tracked: bool, notes: list[str]) -> None:
 
 
 def write(win32, work: Path) -> int:
+    # Read before Word starts: Word writes the name it signs with to the
+    # registry when it is set and again when Word quits.
+    user_info = office_user_info()
+    before = word_pids()
     app = win32.DispatchEx("Word.Application")
-    signers = [office_user_name()]
+    ours = word_pids() - before
+    name = (user_info or {}).get("UserName")
+    signers = [str(name[0])] if name else []
     notes: list[str] = []
     outputs = [(work / "word-saved.docx", False), (work / "word-tracked.docx", True)]
+    still_running: set[int] = set()
     try:
         app.Visible = False
         app.DisplayAlerts = WD_ALERTS_NONE
@@ -339,9 +457,23 @@ def write(win32, work: Path) -> int:
         for saved, tracked in outputs:
             save(app, saved, tracked, notes)
     finally:
-        # Quit only an instance this script alone was using.
-        if app.Documents.Count == 0:
-            app.Quit(WD_DO_NOT_SAVE)
+        try:
+            # Quit only an instance this script alone was using.
+            if app.Documents.Count == 0:
+                app.Quit(WD_DO_NOT_SAVE)
+                del app
+                still_running = wait_for_exit(ours)
+        finally:
+            # Restored even so: a Word still running may write its user
+            # name again when it quits, which is reported below.
+            restore_office_user_info(user_info)
+    if still_running:
+        print(
+            f"Word (pid {', '.join(map(str, sorted(still_running)))}) did not exit within 60 s: "
+            "the Office user name and initials were restored before it quit and may be overwritten; "
+            f"check them under HKCU\\{USER_INFO} once it has quit"
+        )
+        return 1
     needles = personal_strings(signers)
     problems = [p for saved, _ in outputs for p in leaks(saved.name, saved.read_bytes(), needles)]
     if problems:
@@ -351,7 +483,7 @@ def write(win32, work: Path) -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     for saved, _ in outputs:
         shutil.copyfile(saved, OUT / saved.name)
-        print(f"wrote {OUT / saved.name} ({saved.stat().st_size} bytes)")
+        print(f"wrote {(OUT / saved.name).relative_to(ROOT).as_posix()} ({saved.stat().st_size} bytes)")
     for n in notes:
         print(f"note: {n}")
     return 0

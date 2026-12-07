@@ -58,6 +58,9 @@ pub enum Event {
     Eof,
 }
 
+/// Cloned to read a part's element twice (docdif's reader re-reads a story
+/// whose field never ends). Not in pptdif.
+#[derive(Clone)]
 pub struct Parser<'a> {
     reader: Reader<&'a [u8]>,
     part: &'a str,

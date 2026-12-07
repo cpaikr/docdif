@@ -1,6 +1,9 @@
 //! The immutable model of one Word document, read in one view of its
 //! tracked changes.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use serde::Serialize;
 
 /// Which text of a document with tracked changes is read.
@@ -29,23 +32,161 @@ pub struct Document {
     pub view: View,
     /// The body's paragraphs and tables, in order.
     pub body: Vec<Block>,
-    /// Sections: the body's final one and one per paragraph that ends one.
-    pub sections: usize,
+    /// Sections in order: one per paragraph that ends one, and the body's
+    /// final one. Never empty.
+    pub sections: Vec<Section>,
+    /// The header and footer parts the sections name, each read once, in
+    /// the order sections first name them.
+    pub headers: Vec<Story>,
+    pub footers: Vec<Story>,
+    /// Word shows even-page headers and footers apart
+    /// (`w:evenAndOddHeaders` in the settings).
+    pub even_and_odd: bool,
+    /// Footnotes and endnotes in their parts' order, separators excluded.
+    pub footnotes: Vec<Note>,
+    pub endnotes: Vec<Note>,
     /// Paragraph styles by id, from `styles.xml`.
     pub styles: Vec<Style>,
-    /// The body's tracked changes, in document order.
+    /// The tracked changes of the body, headers, footers, and notes, in
+    /// that order, each in document order.
     pub revisions: Vec<Revision>,
-    /// Content in the body or package that is not compared, by what it is.
+    /// Content in the document or package that is not compared, by what it
+    /// is.
     pub not_compared: Vec<(&'static str, usize)>,
-    /// Footnotes, endnotes, and comments in their parts (separators
-    /// excluded).
-    pub footnotes: usize,
-    pub endnotes: usize,
+    /// Comments in their part.
     pub comments: usize,
-    /// Pictures in the body (`w:drawing` pictures and VML images).
-    pub pictures: usize,
     /// Macro-enabled (`.docm`); the macros themselves are not read.
     pub macros: bool,
+}
+
+/// A header, footer, or other run of blocks outside the body.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Story {
+    pub blocks: Vec<Block>,
+}
+
+/// A footnote or endnote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// `w:id`, which references in the body name.
+    pub id: String,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteKind {
+    Footnote,
+    Endnote,
+}
+
+/// A note reference in a paragraph (`w:footnoteReference`,
+/// `w:endnoteReference`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteRef {
+    pub kind: NoteKind,
+    pub id: String,
+}
+
+/// A header or footer slot in a section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HeaderType {
+    Default,
+    First,
+    Even,
+}
+
+impl HeaderType {
+    pub const ALL: [HeaderType; 3] = [HeaderType::Default, HeaderType::First, HeaderType::Even];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HeaderType::Default => "default",
+            HeaderType::First => "first",
+            HeaderType::Even => "even",
+        }
+    }
+}
+
+/// The headers or footers a section names: indices into
+/// [`Document::headers`] or [`Document::footers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Slots {
+    pub default: Option<usize>,
+    pub first: Option<usize>,
+    pub even: Option<usize>,
+}
+
+impl Slots {
+    pub const fn get(&self, slot: HeaderType) -> Option<usize> {
+        match slot {
+            HeaderType::Default => self.default,
+            HeaderType::First => self.first,
+            HeaderType::Even => self.even,
+        }
+    }
+
+    pub const fn set(&mut self, slot: HeaderType, index: usize) {
+        match slot {
+            HeaderType::Default => self.default = Some(index),
+            HeaderType::First => self.first = Some(index),
+            HeaderType::Even => self.even = Some(index),
+        }
+    }
+}
+
+/// A section's page setup, in twentieths of a point (twips) as written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Section {
+    /// How the section starts (`w:type`); `None` for a new page.
+    pub start: Option<String>,
+    /// Page width and height (`w:pgSz`).
+    pub page: Option<(u32, u32)>,
+    /// `w:orient="landscape"`.
+    pub landscape: bool,
+    /// Top, right, bottom, left, header, footer, and gutter (`w:pgMar`).
+    pub margins: Option<[i32; 7]>,
+    /// Text columns (`w:cols w:num`, 1 when unset) and the space between
+    /// them.
+    pub columns: u32,
+    pub column_space: Option<u32>,
+    /// A different first-page header and footer (`w:titlePg`).
+    pub title_page: bool,
+    pub headers: Slots,
+    pub footers: Slots,
+}
+
+impl Section {
+    /// The page setup as text, for comparison and listings: lengths in
+    /// points, exact (a twip is a twentieth of one).
+    pub fn describe(&self) -> String {
+        let pt = |twips: i64| {
+            let s = format!("{:.2}", twips as f64 / 20.0);
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        let mut parts = Vec::new();
+        let orientation = if self.landscape { "landscape" } else { "portrait" };
+        parts.push(match self.page {
+            Some((w, h)) => format!("{orientation} {} x {} pt", pt(w.into()), pt(h.into())),
+            None => format!("{orientation}, page size not set"),
+        });
+        if let Some(m) = self.margins {
+            let names = ["top", "right", "bottom", "left", "header", "footer", "gutter"];
+            let each: Vec<String> = names.iter().zip(m).map(|(n, v)| format!("{n} {}", pt(v.into()))).collect();
+            parts.push(format!("margins {} pt", each.join(", ")));
+        }
+        parts.push(match (self.columns, self.column_space) {
+            (1, _) => "1 column".to_owned(),
+            (n, Some(space)) => format!("{n} columns {} pt apart", pt(space.into())),
+            (n, None) => format!("{n} columns"),
+        });
+        if self.title_page {
+            parts.push("different first page".to_owned());
+        }
+        parts.push(format!("starts {}", self.start.as_deref().unwrap_or("nextPage")));
+        parts.join("; ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +205,187 @@ pub struct Paragraph {
     /// List numbering as written: `numId` and level. The label Word shows
     /// is computed in M3.
     pub numbering: Option<(String, u8)>,
-    /// The text in this view: tabs as `\t`, line breaks as `\n`.
+    /// The text in this view: tabs as `\t`, line breaks as `\n`, and
+    /// field results as Word saved them. Text boxes' text is not part of
+    /// it.
     pub text: String,
+    /// Byte ranges of `text` that are computed field results (see
+    /// [`Field::computed`]), in order and apart.
+    pub computed: Vec<Range<usize>>,
+    /// The fields whose results start in this paragraph, outside any
+    /// computed result.
+    pub fields: Vec<Field>,
+    /// Footnote and endnote references, in order.
+    pub notes: Vec<NoteRef>,
+    /// Inline and anchored pictures, in order.
+    pub pictures: Vec<Image>,
+    /// Text boxes anchored here, in order.
+    pub text_boxes: Vec<TextBox>,
+}
+
+/// A field (`w:fldChar` with `w:instrText`, or `w:fldSimple`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    /// The field code, whitespace collapsed.
+    pub instruction: String,
+    /// Word recomputes the result (page numbers, tables of contents,
+    /// cross-references, sequence numbers, dates): it is compared by its
+    /// instruction, and a change in the result alone is not an edit.
+    pub computed: bool,
+    /// Where the result starts in the paragraph's text, in bytes.
+    pub at: usize,
+}
+
+/// A picture's image, by content.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Image {
+    /// An image part in the package, by a hash of its bytes (FNV-1a).
+    Embedded(u64),
+    /// A linked image, by its target as written.
+    Linked(String),
+    /// The relationship names no image the package holds.
+    Missing,
+}
+
+impl Image {
+    /// The image's identity as text: `fnv1a64:<hex>`, `link:<target>`, or
+    /// `missing`.
+    pub fn id(&self) -> String {
+        match self {
+            Image::Embedded(hash) => format!("fnv1a64:{hash:016x}"),
+            Image::Linked(target) => format!("link:{target}"),
+            Image::Missing => "missing".to_owned(),
+        }
+    }
+}
+
+/// A text box (`w:txbxContent`): blocks of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TextBox {
+    pub blocks: Vec<Block>,
+}
+
+impl Paragraph {
+    /// The text compared: each computed field's result replaced by its
+    /// instruction, so a result Word recomputes is no difference.
+    pub fn content(&self) -> Cow<'_, str> {
+        if self.computed.is_empty() && !self.has_computed_field() {
+            return Cow::Borrowed(&self.text);
+        }
+        let mut out = String::with_capacity(self.text.len());
+        let mut fields = self.fields.iter().filter(|f| f.computed).peekable();
+        let mut ranges = self.computed.iter().peekable();
+        let mut at = 0;
+        loop {
+            // The next field marker or computed range, whichever is first;
+            // a marker goes before a range starting at the same place.
+            let next_field = fields.peek().map(|f| f.at);
+            let next_range = ranges.peek().map(|r| r.start);
+            match (next_field, next_range) {
+                (Some(f), r) if r.is_none_or(|r| f <= r) => {
+                    let f = fields.next().expect("peeked");
+                    let to = f.at.clamp(at, self.text.len());
+                    out.push_str(&self.text[at..to]);
+                    at = to;
+                    out.push(FIELD_MARK);
+                    out.push_str(&f.instruction);
+                    out.push(FIELD_MARK);
+                }
+                (_, Some(_)) => {
+                    let r = ranges.next().expect("peeked");
+                    let start = r.start.clamp(at, self.text.len());
+                    out.push_str(&self.text[at..start]);
+                    at = r.end.clamp(start, self.text.len());
+                }
+                (None, None) => break,
+                (Some(_), None) => unreachable!("handled by the first arm"),
+            }
+        }
+        out.push_str(&self.text[at..]);
+        Cow::Owned(out)
+    }
+
+    /// No text, picture, text box, note reference, or computed field (whose
+    /// result may be empty as saved): not compared.
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.pictures.is_empty()
+            && self.text_boxes.is_empty()
+            && self.notes.is_empty()
+            && !self.has_computed_field()
+    }
+
+    /// Holds a computed field's instruction, which [`Paragraph::content`]
+    /// shows even when the field's saved result is empty.
+    pub fn has_computed_field(&self) -> bool {
+        self.fields.iter().any(|f| f.computed)
+    }
+
+    /// Text that is all computed field results, such as an entry of a
+    /// table of contents: any difference in it is computed. A note
+    /// reference, picture, or text box is more than that.
+    pub fn is_computed_only(&self) -> bool {
+        !self.is_blank()
+            && self.pictures.is_empty()
+            && self.text_boxes.is_empty()
+            && self.notes.is_empty()
+            && self.content().trim().is_empty()
+    }
+
+    /// `later` run on after this paragraph, its paragraph mark removed:
+    /// the text and what hangs off it joined, the later paragraph's
+    /// properties kept.
+    #[must_use]
+    pub fn join(mut self, later: Paragraph) -> Paragraph {
+        let shift = self.text.len();
+        self.text.push_str(&later.text);
+        self.computed.extend(later.computed.into_iter().map(|r| r.start + shift..r.end + shift));
+        self.fields.extend(later.fields.into_iter().map(|f| Field { at: f.at + shift, ..f }));
+        self.notes.extend(later.notes);
+        self.pictures.extend(later.pictures);
+        self.text_boxes.extend(later.text_boxes);
+        Paragraph {
+            style: later.style,
+            outline: later.outline,
+            numbering: later.numbering,
+            text: self.text,
+            computed: self.computed,
+            fields: self.fields,
+            notes: self.notes,
+            pictures: self.pictures,
+            text_boxes: self.text_boxes,
+        }
+    }
+}
+
+/// Marks a computed field's instruction in [`Paragraph::content`]; never
+/// in document text read by docdif (Word writes no object replacement
+/// characters into runs).
+const FIELD_MARK: char = '\u{FFFC}';
+
+/// Every paragraph in `blocks`, in order: those in table cells, and after
+/// each paragraph those of the text boxes it anchors.
+pub fn all_paragraphs(blocks: &[Block]) -> Vec<&Paragraph> {
+    fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a Paragraph>) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(p) => {
+                    out.push(p);
+                    for t in &p.text_boxes {
+                        walk(&t.blocks, out);
+                    }
+                }
+                Block::Table(t) => {
+                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                        walk(&cell.blocks, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, &mut out);
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -93,7 +413,15 @@ impl Cell {
     /// The cell's paragraphs, nested tables included, joined by newlines.
     pub fn text(&self) -> String {
         let mut parts = Vec::new();
-        collect_text(&self.blocks, &mut parts);
+        collect(&self.blocks, &|p| p.text.clone(), &mut parts);
+        parts.join("\n")
+    }
+
+    /// What the cell compares: as [`Cell::text`], with each paragraph's
+    /// [`Paragraph::content`].
+    pub fn content(&self) -> String {
+        let mut parts = Vec::new();
+        collect(&self.blocks, &|p| p.content().into_owned(), &mut parts);
         parts.join("\n")
     }
 }
@@ -105,13 +433,15 @@ impl Table {
     }
 }
 
-fn collect_text(blocks: &[Block], out: &mut Vec<String>) {
+/// `each` of the paragraphs in `blocks`, nested tables included, not text
+/// boxes.
+fn collect(blocks: &[Block], each: &dyn Fn(&Paragraph) -> String, out: &mut Vec<String>) {
     for block in blocks {
         match block {
-            Block::Paragraph(p) => out.push(p.text.clone()),
+            Block::Paragraph(p) => out.push(each(p)),
             Block::Table(t) => {
                 for cell in t.rows.iter().flat_map(|r| &r.cells) {
-                    collect_text(&cell.blocks, out);
+                    collect(&cell.blocks, each, out);
                 }
             }
         }
@@ -169,8 +499,10 @@ pub struct Revision {
     pub text: String,
     /// Where it is, counted as written with all changes shown (1-based):
     /// the body paragraph; the table, row, and column; the table as a whole
-    /// (its properties and grid); or the section (the body's final section
-    /// properties). A change around whole blocks is at the first of them.
+    /// (its properties and grid); the section (the body's final section
+    /// properties); or the note, header, or footer. A change around whole
+    /// blocks is at the first of them; one in a text box is at the body
+    /// paragraph anchoring it.
     #[serde(flatten)]
     pub at: Location,
 }
@@ -192,6 +524,25 @@ pub enum Location {
     WholeTable { table: usize },
     #[serde(rename_all = "camelCase")]
     Section { section: usize },
+    /// A footnote or endnote, 1-based in its part's order.
+    #[serde(rename_all = "camelCase")]
+    Footnote { footnote: usize },
+    #[serde(rename_all = "camelCase")]
+    Endnote { endnote: usize },
+    /// A header or footer, by the first section that names it and its
+    /// slot there.
+    #[serde(rename_all = "camelCase")]
+    Header {
+        section: usize,
+        #[serde(rename = "type")]
+        slot: HeaderType,
+    },
+    #[serde(rename_all = "camelCase")]
+    Footer {
+        section: usize,
+        #[serde(rename = "type")]
+        slot: HeaderType,
+    },
 }
 
 /// A warning about the document, for the envelope.
@@ -215,6 +566,63 @@ impl Document {
             Block::Table(t) => Some(t),
             Block::Paragraph(_) => None,
         })
+    }
+
+    /// The header (or footer) Word shows in `slot` of section `section`
+    /// (0-based), as an index into [`Document::headers`] (or `footers`):
+    /// `None` when the slot is not in use there or no section names one.
+    /// Sections past the last show the last one's default and even-page
+    /// parts. See [`Document::shown_headers`].
+    pub fn header_in(&self, footer: bool, section: usize, slot: HeaderType) -> Option<usize> {
+        let shown = self.shown_headers(footer);
+        let last = shown.len().checked_sub(1)?;
+        if section > last && slot == HeaderType::First {
+            return None;
+        }
+        shown[section.min(last)].get(slot)
+    }
+
+    /// The headers (or footers) each section shows, in one pass. A
+    /// first-page slot is in use only in a section with `w:titlePg`, an
+    /// even-page one only with `w:evenAndOddHeaders` (Word writes even-page
+    /// parts without the setting). A section that names no part for a slot
+    /// takes the previous section's: Word-saved fixtures show a linked
+    /// section naming none, but what Word then shows is unverified
+    /// (TODO.md "Verification").
+    pub fn shown_headers(&self, footer: bool) -> Vec<Slots> {
+        let mut named = Slots::default();
+        self.sections
+            .iter()
+            .map(|s| {
+                let own = if footer { s.footers } else { s.headers };
+                for slot in HeaderType::ALL {
+                    if let Some(x) = own.get(slot) {
+                        named.set(slot, x);
+                    }
+                }
+                Slots {
+                    default: named.default,
+                    first: named.first.filter(|_| s.title_page),
+                    even: named.even.filter(|_| self.even_and_odd),
+                }
+            })
+            .collect()
+    }
+
+    /// The body's pictures, in table cells and text boxes too.
+    pub fn body_pictures(&self) -> usize {
+        all_paragraphs(&self.body).iter().map(|p| p.pictures.len()).sum()
+    }
+
+    pub fn body_text_boxes(&self) -> usize {
+        all_paragraphs(&self.body).iter().map(|p| p.text_boxes.len()).sum()
+    }
+
+    /// The body's fields outside computed results, and how many of them
+    /// are computed.
+    pub fn body_fields(&self) -> (usize, usize) {
+        let fields = all_paragraphs(&self.body).into_iter().flat_map(|p| &p.fields);
+        fields.fold((0, 0), |(all, computed), f| (all + 1, computed + usize::from(f.computed)))
     }
 
     pub fn style(&self, id: &str) -> Option<&Style> {

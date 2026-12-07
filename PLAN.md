@@ -28,7 +28,13 @@ Status:
   python-docx text parity and Word Accept All and Reject All parity pass
   on every public fixture; the private corpus was not present, so its
   parity and smoke runs are still to do (TODO.md).
-- Next action: M2, starting with footnotes and endnotes.
+- M2 done on 2026-12-08: footnotes and endnotes, headers and footers by
+  section and type, text boxes, pictures by image hash, sections' page
+  setup, and fields, with computed results counted under `computed`
+  instead of listed. The Word-saved fixtures gained a text box, an inline
+  picture, and note text. The private corpus was again not present, so
+  its smoke run is still to do (TODO.md).
+- Next action: M3, numbering labels.
 
 ## Decisions
 
@@ -141,14 +147,29 @@ program (`word.rs` with its script): converting a rejected input.
   `format`, `style`, `comment`. One vocabulary for `--kind` and the output.
 - **Text:** compared exactly after alignment; a changed paragraph carries
   both texts and word marks.
-- **Fields:** `PAGE`, `NUMPAGES`, `TOC`, `PAGEREF`, `REF`, `SEQ`,
-  `STYLEREF`, and date fields compare by instruction; their cached text is
-  computed content. Other fields' results are content. The list is tuned on
-  Word-saved fixtures.
+- **Fields:** `PAGE`, `NUMPAGES`, `SECTIONPAGES`, `TOC`, `PAGEREF`, `REF`,
+  `SEQ`, `STYLEREF`, and the date fields (`DATE`, `TIME`, `CREATEDATE`,
+  `SAVEDATE`, `PRINTDATE`) compare by instruction; their cached text is
+  computed content, and a pair that differs only there is counted under
+  `computed`, not listed. Other fields' results are content. Hidden
+  bookmark names (`_Toc123`, `_Ref123`) are cut to their prefix, since
+  Word renames them on every update. A paragraph that is all computed
+  results (a table-of-contents entry) and only one file has is counted
+  too; the paragraph where a table of contents begins holds its
+  instruction, so a new table of contents is one listed change.
+- **Text boxes:** hang off their anchoring paragraph, outside its text,
+  and pair through it; inside `mc:AlternateContent` only the first choice
+  is read, and a VML fallback only when there is no choice.
+- **Notes:** pair through references in paired paragraphs, then by equal
+  content, then by similarity. **Headers and footers:** by section and
+  type, only the types in use (first with `w:titlePg`, even with
+  `w:evenAndOddHeaders`), a section naming none taking the previous one's.
+  **Sections:** by index, compared as a page-setup description.
 - **Numbering:** a paragraph's label is shown with every change in it. A
   label that differs only because paragraphs were inserted above is
   computed; a changed numbering level or list is a change.
-- **Pictures:** by a hash of the image bytes.
+- **Pictures:** by a hash of the image bytes (FNV-1a over the image
+  part), a linked picture by its target, on paired paragraphs and cells.
 - **One file against itself:** `compare DOC DOC --base-revisions reject`
   lists that file's tracked changes as a comparison, in the same report.
 - **Ids:** built from location (part, base and other block index, kind),
@@ -291,17 +312,13 @@ pedantic, tests, and a CLI smoke run.
 ## Unverified facts
 
 A file-format fact counts as verified only after it is observed in a
-Word-saved file:
+Word-saved file. Verified so far: TODO.md, "Verification". Still open:
 
-- how Word writes a deleted paragraph mark, and a move (`moveFrom`,
-  `moveTo`, and their range marks);
-- complex fields (`fldChar` begin, separate, end) against `fldSimple`, and
-  where the cached result of a table of contents sits;
-- text boxes inside markup-compatibility blocks, read from the first
-  choice only;
 - numbering reached through a paragraph style, level overrides, and the
   Korean `numFmt` values Word writes;
-- which header and footer a section inherits when it names none;
+- which header and footer Word shows in a section that names none
+  (Word-saved files show such a section; what Word displays there is
+  taken from the specification);
 - Strict Open XML namespaces in a Word-saved document;
 - that Simple Markup is the view Word opens a tracked document in on the
   maintainer's installations.
