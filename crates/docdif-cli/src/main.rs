@@ -1,6 +1,6 @@
 //! `docdif`: the process boundary. Parses arguments, runs one command, and
 //! writes exactly one stdout document: a JSON envelope, or plain text for
-//! help and `--version`. stderr stays empty, even when a command panics.
+//! help, `--version`, and `--format text` views. stderr stays empty, even when a command panics.
 
 mod cli;
 mod commands;
@@ -94,14 +94,13 @@ fn main() -> ExitCode {
         }
     };
     let name = cli.command.name();
-    match guarded(|| commands::run(&cli.command)) {
+    let pretty = cli.pretty;
+    match guarded(|| commands::run(cli.command)).unwrap_or_else(|detail| Err(Failure::internal(&detail))) {
+        Ok(commands::Output::Text(text)) => finish(&text, ExitCode::SUCCESS),
         Ok(commands::Output::Json { result, warnings }) => {
-            finish(&Envelope::success(name, result, &warnings).render(cli.pretty), ExitCode::SUCCESS)
+            finish(&Envelope::success(name, result, &warnings).render(pretty), ExitCode::SUCCESS)
         }
-        Err(detail) => {
-            let failure = Failure::internal(&detail);
-            finish(&Envelope::failure(name, &failure).render(cli.pretty), ExitCode::from(failure.exit_code()))
-        }
+        Err(failure) => finish(&Envelope::failure(name, &failure).render(pretty), ExitCode::from(failure.exit_code())),
     }
 }
 

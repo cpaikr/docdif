@@ -25,6 +25,8 @@ pub enum ErrorCode {
     OutputExists,
     /// Reading or writing the filesystem failed.
     IoError,
+    /// Two compared files hold different document formats. Not in pptdif.
+    FormatMismatch,
 }
 
 impl ErrorCode {
@@ -37,6 +39,7 @@ impl ErrorCode {
             Self::InvalidArgument => "invalid_argument",
             Self::OutputExists => "output_exists",
             Self::IoError => "io_error",
+            Self::FormatMismatch => "format_mismatch",
         }
     }
 }
@@ -77,6 +80,7 @@ mod tests {
             ErrorCode::InvalidArgument,
             ErrorCode::OutputExists,
             ErrorCode::IoError,
+            ErrorCode::FormatMismatch,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
         }

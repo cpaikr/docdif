@@ -16,6 +16,12 @@ doc = false
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+docdif.workspace = true
+same-file.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+docdif-fixtures.workspace = true
+zip.workspace = true

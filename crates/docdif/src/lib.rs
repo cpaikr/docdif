@@ -3,19 +3,19 @@
 //!
 //! The library owns every document rule and has no process I/O; the
 //! `docdif-cli` crate adapts it to the process contract. Format-neutral
-//! modules sit at the top; Word-specific ones will live under `docx`. See
+//! modules sit at the top; Word-specific ones live under [`docx`]. See
 //! `ARCHITECTURE.md` for the module map and `PLAN.md` for the milestones.
 
-// The modules copied from pptdif have no callers until the Word reader
-// lands in M1; remove these allowances as each gains one.
 pub mod align;
+pub mod docx;
 mod error;
-#[allow(dead_code, reason = "used from M1, by the Word reader")]
+pub mod format;
+#[allow(dead_code, reason = "kept in step with pptdif; some helpers wait for later milestones")]
 mod package;
-#[allow(dead_code, reason = "used from M1, by the comparison and report")]
 mod textdiff;
-#[allow(dead_code, reason = "used from M1, by the Word reader")]
+#[allow(dead_code, reason = "kept in step with pptdif; some helpers wait for later milestones")]
 mod xml;
 
 pub use error::{Error, ErrorCode};
 pub use package::Limits;
+pub use textdiff::Marks;

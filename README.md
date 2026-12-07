@@ -8,16 +8,33 @@ its side-by-side HTML report. Word (`.docx`, `.docm`) comes first, then
 PDF, HWP, and HWPX. Its results never depend on Word; Word is used only
 to convert inputs the reader rejects, such as `.doc`, where it is installed.
 
-**Status:** M0 (scaffold and survey) is done; no document is read yet.
-The next milestone, M1, adds the Word reader and `inspect`, `text`,
-`revisions`, and `compare` over the body. See [PLAN.md](PLAN.md).
+**Status:** M1 is done: the body of a Word document (paragraphs, tables,
+tracked changes) is read and compared. Footnotes, headers, footers, and
+pictures are counted but not yet compared (M2). See [PLAN.md](PLAN.md).
 
 ## Commands
 
-- `docdif version` prints the version and contract as a JSON envelope.
-- `docdif --help` lists commands; `docdif --version` prints the version.
+Every command prints one JSON envelope on stdout (`--pretty` indents it)
+unless `--format text` asks for a plain listing; `docdif <command> --help`
+has the details and examples.
 
-The planned commands are in [PLAN.md](PLAN.md), "Commands".
+- `docdif inspect DOC`: counts of paragraphs, headings, tables, sections,
+  notes, comments, pictures, and tracked changes, and the styles in use.
+  No document text.
+- `docdif text DOC [--heading TEXT] [--paragraph N[-M]]`: the body's
+  blocks with index, style, and the headings above them.
+- `docdif revisions DOC`: the document's tracked changes with kind,
+  author, date, text, and place.
+- `docdif compare BASE OTHER`: what changed between two bodies. Options:
+  `--kind paragraph,text,table`, `--limit N` (default 500; 0 for all),
+  `--all` (every block pair), `--revisions accept|reject` (default
+  accept), `--base-revisions`/`--other-revisions`, `--align
+  content|position`, and `-o FILE [--force]`.
+- `docdif version` prints the version and contract; `docdif --version`
+  prints the version.
+
+`inspect`, `text`, and `compare` read tracked changes accepted by default;
+`--revisions reject` reads the text before them.
 
 | Path | Purpose |
 |---|---|
@@ -28,6 +45,7 @@ The planned commands are in [PLAN.md](PLAN.md), "Commands".
 | `fixtures/private/` | Real documents for local checks; git-ignored |
 | `scripts/check.py` | All repository checks |
 | `scripts/word_fixture.py` | Has Word write `fixtures/word/` (Windows, Word, pywin32) |
+| `scripts/parity.py`, `scripts/revision_parity.py` | Oracles: python-docx text, Word's Accept and Reject All |
 
 ## Building
 
@@ -38,8 +56,10 @@ cargo build --release
 python scripts/check.py
 ```
 
-`scripts/check.py` needs only the Python standard library; with
-python-docx installed it also opens every fixture with it.
+`scripts/check.py` needs only the Python standard library. With
+python-docx installed it also opens every fixture with it and checks
+`docdif text` against it; on Windows with Word and pywin32 it checks
+the accepted and rejected views against Word's own.
 
 ## Licence
 

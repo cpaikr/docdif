@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3d190fd21b5dbd9b24999b948815977b5c4349ea1125bcb191ef2e3c3ece89c0 # shrinks to blocks = [Paragraph([0]), Paragraph([0]), Paragraph([0]), Paragraph([0]), Paragraph([6, 8, 0, 2])], edits = [Delete(161902089769703749), Insert(0, Paragraph([6, 0, 1, 2]))]

@@ -15,6 +15,16 @@ pub const CONTRACT_VERSION: &str = "1";
 pub struct Warning {
     pub code: String,
     pub message: String,
+    /// The input a `compare` warning is about: `base` or `other`. Absent
+    /// for a warning about the comparison itself and for one-file commands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side: Option<&'static str>,
+}
+
+impl From<docdif::docx::model::Warning> for Warning {
+    fn from(w: docdif::docx::model::Warning) -> Self {
+        Self { code: w.code.to_owned(), message: w.message, side: None }
+    }
 }
 
 /// A failed invocation.
@@ -47,6 +57,12 @@ impl Failure {
 
     pub const fn exit_code(&self) -> u8 {
         if self.usage { 2 } else { 1 }
+    }
+}
+
+impl From<docdif::Error> for Failure {
+    fn from(e: docdif::Error) -> Self {
+        Self { code: e.code.as_str(), message: e.message, hint: e.hint, usage: false }
     }
 }
 
