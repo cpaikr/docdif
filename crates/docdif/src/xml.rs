@@ -64,6 +64,8 @@ pub struct Parser<'a> {
     depth: usize,
     /// The `End` owed for a self-closing tag.
     pending_end: Option<String>,
+    /// A root element was opened; a second one is malformed. Not in pptdif.
+    seen_root: bool,
 }
 
 fn local(name: &str) -> String {
@@ -75,7 +77,7 @@ impl<'a> Parser<'a> {
     pub fn new(text: &'a str, part: &'a str) -> Self {
         let mut reader = Reader::from_str(text);
         reader.config_mut().trim_text(false);
-        Self { reader, part, depth: 0, pending_end: None }
+        Self { reader, part, depth: 0, pending_end: None, seen_root: false }
     }
 
     fn error(&self, detail: impl std::fmt::Display) -> Error {
@@ -95,6 +97,17 @@ impl<'a> Parser<'a> {
         Ok(Element { name: local(start.name().as_ref()), attrs, prefixed })
     }
 
+    /// Notes an element opening at the top level; only one may.
+    fn root(&mut self) -> Result<(), Error> {
+        if self.depth == 0 {
+            if self.seen_root {
+                return Err(self.error("more than one root element"));
+            }
+            self.seen_root = true;
+        }
+        Ok(())
+    }
+
     pub fn next(&mut self) -> Result<Event, Error> {
         if let Some(name) = self.pending_end.take() {
             self.depth -= 1;
@@ -104,6 +117,7 @@ impl<'a> Parser<'a> {
             let event = self.reader.read_event().map_err(|e| self.error(e))?;
             return Ok(match event {
                 QEvent::Start(start) => {
+                    self.root()?;
                     self.depth += 1;
                     if self.depth > MAX_DEPTH {
                         return Err(Error::new(
@@ -114,6 +128,7 @@ impl<'a> Parser<'a> {
                     Event::Start(self.element(&start)?)
                 }
                 QEvent::Empty(start) => {
+                    self.root()?;
                     let element = self.element(&start)?;
                     self.depth += 1;
                     self.pending_end = Some(element.name.clone());
@@ -189,7 +204,8 @@ impl<'a> Parser<'a> {
             match self.next()? {
                 Event::Start(e) => {
                     depth += 1;
-                    let mut attrs: Vec<String> = e.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    // Values quoted, so `a="1,b=2"` and `a="1" b="2"` differ. Not in pptdif.
+                    let mut attrs: Vec<String> = e.attrs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
                     attrs.sort();
                     out.push_str(&e.name);
                     if !attrs.is_empty() {
@@ -239,6 +255,24 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::{Event, Parser};
+
+    #[test]
+    fn a_second_root_element_is_malformed() {
+        let mut p = Parser::new(r#"<Types/><Types><Override PartName="/x"/></Types>"#, "t.xml");
+        assert!(matches!(p.next(), Ok(Event::Start(_))));
+        assert!(matches!(p.next(), Ok(Event::End(_))));
+        assert_eq!(p.next().unwrap_err().code, crate::ErrorCode::InvalidXml);
+    }
+
+    #[test]
+    fn descriptions_keep_attribute_boundaries() {
+        let describe = |xml: &str| {
+            let mut p = Parser::new(xml, "t.xml");
+            p.next().unwrap();
+            p.describe_rest().unwrap()
+        };
+        assert_ne!(describe(r#"<r><x a="1,b=2"/></r>"#), describe(r#"<r><x a="1" b="2"/></r>"#));
+    }
 
     fn events(xml: &str) -> Vec<Event> {
         let mut p = Parser::new(xml, "test.xml");

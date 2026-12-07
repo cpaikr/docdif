@@ -70,6 +70,14 @@ fn invalid_invocation_is_a_json_failure_with_exit_2() {
 }
 
 #[test]
+fn a_typo_after_an_unknown_flag_points_to_the_root_help() {
+    let run = docdif(["--bogus", "no-such-command"]);
+    let env = envelope(&run);
+    assert_eq!(run.code, 2);
+    assert_eq!(env["error"]["hint"], "run `docdif --help` for commands");
+}
+
+#[test]
 fn pretty_indents_failures_too() {
     let run = docdif(["version", "--pretty", "--nope"]);
     assert_eq!(run.code, 2);

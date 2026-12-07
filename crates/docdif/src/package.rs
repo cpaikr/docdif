@@ -126,7 +126,15 @@ impl Package<std::io::Cursor<Vec<u8>>> {
 }
 
 impl<R: Read + Seek> Package<R> {
-    pub fn new(reader: R, limits: &Limits) -> Result<Self, Error> {
+    pub fn new(mut reader: R, limits: &Limits) -> Result<Self, Error> {
+        // The convenience constructors check this first with a better
+        // message; any other reader is held to the same bound. Not in pptdif.
+        let io = |e: std::io::Error| Error::new(ErrorCode::IoError, format!("reading the document: {e}"));
+        let len = reader.seek(std::io::SeekFrom::End(0)).map_err(io)?;
+        reader.rewind().map_err(io)?;
+        if len > limits.max_file_bytes {
+            return Err(invalid(format!("the file is larger than {} bytes", limits.max_file_bytes)));
+        }
         let archive = ZipArchive::new(reader).map_err(|e| invalid(format!("the ZIP container is unreadable: {e}")))?;
         if archive.len() > limits.max_members {
             return Err(invalid(format!("the archive has more than {} members", limits.max_members)));
@@ -169,13 +177,15 @@ impl<R: Read + Seek> Package<R> {
             .map_err(|e| invalid(format!("{actual} cannot be decompressed: {e}")))?;
         drop(member);
         let len = bytes.len() as u64;
+        // Charged before any rejection, so retries cannot decompress past
+        // the document's budget. Not in pptdif.
+        self.read_total += len;
         if len > max_member_bytes {
             return Err(invalid(format!("{actual} decompresses to more than {max_member_bytes} bytes")));
         }
         if len > room {
             return Err(invalid(format!("the document decompresses to more than {max_total_bytes} bytes")));
         }
-        self.read_total += len;
         Ok(Some((actual, bytes)))
     }
 
@@ -310,6 +320,27 @@ mod tests {
         assert_eq!(super::decode(vec![0xFF, 0xFE, 0x41]), None);
         assert_eq!(super::decode(b"\xEF\xBB\xBF<a/>".to_vec()).as_deref(), Some("<a/>"));
         assert_eq!(super::decode(vec![0xC3]), None);
+    }
+
+    #[test]
+    fn any_reader_is_held_to_the_file_size_bound() {
+        let bytes = zipped(&[("a.xml", "<a/>")]);
+        let limits = Limits { max_file_bytes: bytes.len() as u64 - 1, ..Limits::default() };
+        let err = Package::new(std::io::Cursor::new(bytes), &limits).err().unwrap();
+        assert_eq!(err.code, ErrorCode::InvalidArchive);
+    }
+
+    #[test]
+    fn a_rejected_member_still_spends_the_budget() {
+        let big = "x".repeat(100);
+        let bytes = zipped(&[("big.xml", &big), ("small.xml", "<a/>")]);
+        let limits = Limits { max_member_bytes: 50, max_total_bytes: 120, ..Limits::default() };
+        let mut pkg = Package::from_bytes(bytes, &limits).unwrap();
+        // Each failed read decompresses up to the member bound and is charged.
+        assert!(pkg.read_text("big.xml").is_err());
+        assert!(pkg.read_text("big.xml").is_err());
+        let err = pkg.read_text("big.xml").unwrap_err();
+        assert!(err.message.contains("the document decompresses"), "{}", err.message);
     }
 
     fn zipped(members: &[(&str, &str)]) -> Vec<u8> {

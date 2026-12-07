@@ -369,11 +369,13 @@ fn equal_left(
 }
 
 /// How many pairs of items the similarity pass may compare in one gap.
-/// Each comparison merges two token lists, so a pair costs itself plus an
-/// average item's tokens on each side.
+/// Each comparison merges two token lists and, when both have labels,
+/// two label bigram lists, so a pair costs itself plus an average item's
+/// tokens and label length on each side. (Label length is not in pptdif.)
 fn full_search(base: &[Item], other: &[Item]) -> usize {
-    let tokens = |items: &[Item]| items.iter().map(|it| it.tokens.len()).sum::<usize>();
-    let per_pair = 1 + tokens(base).div_ceil(base.len().max(1)) + tokens(other).div_ceil(other.len().max(1));
+    let size =
+        |items: &[Item]| items.iter().map(|it| it.tokens.len() + it.key.as_ref().map_or(0, String::len)).sum::<usize>();
+    let per_pair = 1 + size(base).div_ceil(base.len().max(1)) + size(other).div_ceil(other.len().max(1));
     MAX_GAP_WORK.min(MAX_GAP_TOKEN_WORK / per_pair)
 }
 

@@ -12,6 +12,15 @@ holds what is left. Remove an item when it lands.
 - **Private corpus:** `scripts/check.py` does not yet look at
   `fixtures/private/`; add the counts-only runs with M1.
 
+## Shared modules
+
+The copies diverged from pptdif `4403b1b` in M0 review (each marked "Not in
+pptdif" in the code); pptdif and xldif likely need the same fixes:
+`textdiff` compares token ids, not strings, in its table; `align` counts
+label length in a gap's work; `package` bounds any reader's size and
+charges rejected reads to the budget; `xml` refuses a second root element
+and quotes attribute values in `describe_rest`.
+
 ## Verification
 
 Facts PLAN.md lists under "Unverified facts", with what M0's Word-saved

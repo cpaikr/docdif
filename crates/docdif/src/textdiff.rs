@@ -8,6 +8,8 @@
 //! whitespace, or one other character. That keeps a word of prose and a
 //! reference or name of a formula whole.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 /// The token table a comparison may fill, in cells (four bytes each).
@@ -97,13 +99,23 @@ fn kept(base: &[Token<'_>], other: &[Token<'_>], limit: usize) -> (Vec<bool>, Ve
     if table == 0 || table > limit {
         return (keep_a, keep_b, 0);
     }
+    // Each distinct token text gets an id once, so a table cell compares
+    // two numbers, not two possibly long strings. Not in pptdif.
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    let (mut id_a, mut id_b) = (Vec::with_capacity(rows), Vec::with_capacity(cols));
+    for (tokens, out) in [(mid_a, &mut id_a), (mid_b, &mut id_b)] {
+        for t in tokens {
+            let next = u32::try_from(ids.len()).expect("fewer tokens than the table limit");
+            out.push(*ids.entry(t.text).or_insert(next));
+        }
+    }
     // common[i * width + j]: the longest common subsequence of
     // mid_a[i..] and mid_b[j..].
     let width = cols + 1;
     let mut common = vec![0u32; (rows + 1) * width];
     for i in (0..rows).rev() {
         for j in (0..cols).rev() {
-            common[i * width + j] = if same(&mid_a[i], &mid_b[j]) {
+            common[i * width + j] = if id_a[i] == id_b[j] {
                 common[(i + 1) * width + j + 1] + 1
             } else {
                 common[(i + 1) * width + j].max(common[i * width + j + 1])
@@ -112,7 +124,7 @@ fn kept(base: &[Token<'_>], other: &[Token<'_>], limit: usize) -> (Vec<bool>, Ve
     }
     let (mut i, mut j) = (0, 0);
     while i < rows && j < cols {
-        if same(&mid_a[i], &mid_b[j]) {
+        if id_a[i] == id_b[j] {
             keep_a[head + i] = true;
             keep_b[head + j] = true;
             i += 1;

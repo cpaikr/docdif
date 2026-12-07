@@ -266,7 +266,8 @@ pub fn paragraph(text: &str) -> String {
 /// A paragraph in style `style` (a style id, such as `Heading1`).
 pub fn styled(style: &str, text: &str) -> String {
     format!(
-        r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="{}"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
+        escape(style),
         escape(text)
     )
 }
@@ -428,5 +429,7 @@ mod tests {
     fn text_is_escaped() {
         let m = members(RawDocument::new(&super::paragraph("A & B <C>")).to_bytes());
         assert!(member(&m, "word/document.xml").contains("A &amp; B &lt;C&gt;"));
+        let m = members(RawDocument::new(&super::styled("A&B", "x")).to_bytes());
+        assert!(member(&m, "word/document.xml").contains(r#"w:val="A&amp;B""#));
     }
 }

@@ -178,6 +178,8 @@ def build(doc, notes: list[str]) -> None:
 def track(doc, notes: list[str]) -> None:
     """Makes tracked changes on a built document."""
     doc.TrackRevisions = True
+    # A document setting, so the user's own Word options are untouched.
+    doc.TrackFormatting = True
     find = lambda text: next(p for p in doc.Paragraphs if text in p.Range.Text)  # noqa: E731
 
     # An inserted word.
@@ -210,7 +212,8 @@ def track(doc, notes: list[str]) -> None:
     table = doc.Tables(1)
     row = table.Rows.Add()
     row.Cells(1).Range.Text = "Labels"
-    find("Scope of work").Range.Font.Bold = True
+    # The heading itself, not its table-of-contents entry.
+    next(p for p in doc.Paragraphs if p.Range.Text == "Scope of work\r").Range.Font.Bold = True
 
 
 def office_user_name() -> str:
@@ -245,6 +248,15 @@ def personal_strings(user_names: list[str]) -> list[str]:
     return sorted(s for s in found if len(s) >= 2 and s.lower() not in {"user", "users"})
 
 
+def holds(text: str, needle: str) -> bool:
+    """Whether `needle` appears in `text` as a whole word: a name part
+    such as "Han" must not match inside `hAnsiTheme`. Paths (with a
+    separator) match anywhere."""
+    if any(c in needle for c in "\\/:"):
+        return needle.lower() in text.lower()
+    return re.search(rf"(?<![^\W_]){re.escape(needle)}(?![^\W_])", text, re.IGNORECASE) is not None
+
+
 # Who wrote or last saved a package, in docProps/core.xml.
 SIGNATURE = re.compile(rb"<(?:\w+:)?(creator|lastModifiedBy)>\s*([^<\s][^<]*)</")
 # A signed-in account behind a revision author, in word/people.xml.
@@ -263,8 +275,8 @@ def leaks(label: str, data: bytes, needles: list[str]) -> list[str]:
                 out += leaks(where, member, needles)
                 continue
             for form in ("utf-8", "utf-16-le"):
-                text = member.decode(form, errors="ignore").lower()
-                out += [f"{where} holds {n!r}" for n in needles if n.lower() in text]
+                text = member.decode(form, errors="ignore")
+                out += [f"{where} holds {n!r}" for n in needles if holds(text, n)]
             # Only the field's name is printed, never its value.
             out += [f"{where} records a {m.group(1).decode()}" for m in SIGNATURE.finditer(member)]
             out += [f"{where} records a signed-in account" for _ in PRESENCE.finditer(member)]
@@ -289,15 +301,19 @@ def save(app, saved: Path, tracked: bool, notes: list[str]) -> None:
         if tracked:
             # Revisions carry an author: an invented one, never the user.
             # Word signs revisions with the signed-in Office account unless
-            # told to use its local user name; both settings are restored.
-            # Setting UserName writes the local user name to the registry,
-            # so that value is restored there, after the option.
-            local_name, local_info = office_user_name(), app.Options.UseLocalUserInfo
+            # told to use its local user name; every setting touched is
+            # restored before Word quits. Setting UserName writes the local
+            # name to the registry, and Word also keeps its own copy in its
+            # settings, written when it quits (observed 2026-12-07), so the
+            # name is set back in Word as well as in the registry.
+            word_name, local_name = app.UserName, office_user_name()
+            local_info = app.Options.UseLocalUserInfo
             app.Options.UseLocalUserInfo = True
             app.UserName = "Reviewer"
             try:
                 track(doc, notes)
             finally:
+                app.UserName = word_name
                 app.Options.UseLocalUserInfo = local_info
                 set_office_user_name(local_name)
         # Removes the author and last editor, and renames most revision

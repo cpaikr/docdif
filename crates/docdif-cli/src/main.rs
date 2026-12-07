@@ -10,8 +10,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 use std::sync::Mutex;
 
-use clap::Parser as _;
 use clap::error::ErrorKind;
+use clap::{CommandFactory as _, Parser as _};
 
 use crate::cli::Cli;
 use crate::envelope::{Envelope, Failure};
@@ -82,7 +82,9 @@ fn main() -> ExitCode {
             let message =
                 rendered.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ").to_owned();
             let command = command_name(&lossy);
-            let hint = if command.is_empty() || e.kind() == ErrorKind::InvalidSubcommand {
+            // A name that is not a command (a typo) gets the root help.
+            let known = Cli::command().get_subcommands().any(|c| c.get_name() == command);
+            let hint = if !known || e.kind() == ErrorKind::InvalidSubcommand {
                 "run `docdif --help` for commands".to_owned()
             } else {
                 format!("run `docdif {command} --help` for options and examples")
