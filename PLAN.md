@@ -18,14 +18,18 @@ shows running text rather than grids or slides.
 
 Status:
 - Drafted on 2026-12-07 from a reading of pptdif at `4403b1b` and xldif at
-  `baee179`, and a discussion with the maintainer. Nothing is built.
-- Next action: M0.
+  `baee179`, and a discussion with the maintainer.
+- M0 done on 2026-12-07: the survey confirmed building (see "Build or
+  reuse"); the workspace, copied modules, process contract, fixture
+  builder, Word fixture script with its two Word-saved documents, docs,
+  `scripts/check.py`, and CI exist.
+- Next action: M1, starting with the Word reader.
 
 ## Decisions
 
 | Decision | Choice | Why |
 |---|---|---|
-| Build or reuse | Build, to be confirmed by the M0 survey | The siblings found no tool that aligns by content and gives agents a change list without Office. The survey checks whether that holds for Word: Word's own Compare (`Application.CompareDocuments`), Open-Xml-PowerTools `WmlComparer`, python-redlines, docx4j, pandoc-based diffs, and the commercial redliners (Draftable, Litera) |
+| Build or reuse | Build, confirmed by the M0 survey on 2026-12-07 | No surveyed tool aligns paragraphs by content into a change list built for agents with computed numbering labels and Korean-aware tokens, without Word. Docxodus (.NET or WASM, MIT) is the closest: move pairing, accepted-view comparison, and typed revision and change JSON, but its change list follows its redline, not a paragraph pairing, and it documents neither numbering labels in the output nor Korean text. jubarte-redlines (Rust, Apache-2.0 from 0.19, pre-1.0) lists the revisions of the redline it writes. Word's Compare, Open-Xml-PowerTools `WmlComparer` and its Codeuctivity fork, python-redlines (wraps Docxodus), docx4j, Aspose.Words, LibreOffice, and the commercial redliners (Draftable, Litera) produce redline documents, need Word, .NET, a JVM, LibreOffice, or a service, or give no structured list. Reused as oracles instead: Word (COM) for accepted and rejected text and numbering labels, Docxodus and jubarte as no-Word cross-checks of pairing, and pandoc `--track-changes=accept|reject` for accepted and rejected text |
 | Formats | `.docx` first, then PDF, HWP, HWPX. Same-format pairs only; a `.docx` against a `.pdf` is refused (`format_mismatch`) | Decided 2026-12-07. Each format keeps its own model and comparison, so each can go as deep as its format allows. The cost is accepted: no draft-against-signed-PDF comparison, and the comparison is written once per format |
 | Layout for later formats | One `docdif` executable. In `crates/docdif`, format-neutral modules at the top (`package`, `xml`, `align`, `textdiff`, `error`, the report shell) and everything Word-specific under `docx/`. The format is told from content, not the extension, and results carry `format` | Later formats add a sibling module tree without moving Word code. Nothing else is built for them now |
 | Relation to xldif and pptdif | Copy `package`, `xml`, `align`, `textdiff`, and `error` from pptdif `4403b1b`, each with a header naming its origin. No path or git dependency | pptdif's rule. This is the third copy: extract a shared crate once docdif's M1 shows what the three really share |
