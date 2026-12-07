@@ -27,18 +27,23 @@
 //! contents does), so its state lives with the story, not the paragraph.
 //! A field's structure (begin, separate, end) is read as written in both
 //! views, so an end in content dropped in this view still ends it; the
-//! field is in this view when its begin is kept. A field nested in another
+//! field is in this view when its begin is kept (not in a run or a
+//! block-level container dropped in it). A field nested in another
 //! field's instruction (`{ = { NUMPAGES } - 1 }`) is part of that
 //! instruction: its result is not text and it is not a field of its own,
 //! and a computed one makes the outer field computed. A field that never
 //! ends in its story is not a field: the story is read again with its
-//! begin ignored, so it cannot hide or mark as computed all that follows.
+//! begin ignored, so it cannot hide or mark as computed all that follows;
+//! so is a complex field begun in a `w:fldSimple` and not ended there.
 //!
 //! Pictures are identified by a hash of their image part's bytes, through
 //! the relationship their `a:blip` (or VML `v:imagedata`) names; a linked
-//! picture by its target. Charts, `SmartArt`, embedded objects, other
-//! shapes, and comments are counted for the `not_compared` warning.
+//! picture by its target. An image part is read only for a picture kept in
+//! the view, so an image nothing shows cannot fail a read. Charts,
+//! `SmartArt`, embedded objects, other shapes, and comments are counted for
+//! the `not_compared` warning.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{Read, Seek};
@@ -59,6 +64,10 @@ const MAIN_TYPES: [&str; 4] = [
     "application/vnd.ms-word.document.macroEnabled.main+xml",
     "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
 ];
+
+/// Reads a package member's bytes by name: `None` when the package holds
+/// no such member.
+type Load<'s> = Box<dyn FnMut(&str) -> Result<Option<Vec<u8>>, Error> + 's>;
 
 /// Fields whose result Word recomputes (PLAN.md "Fields"): page numbers,
 /// tables of contents, cross-references, sequence numbers, style
@@ -137,14 +146,18 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
         None => 0,
     };
 
-    let mut images = Images::default();
-    let mut reader = Reader::new(view, &styles, limits.max_records);
-    reader.images = images.of(&mut pkg, &rels)?;
+    // The reader reads an image part only when a picture it keeps uses it,
+    // so a relationship nothing uses costs nothing and cannot fail a read.
+    let pkg = RefCell::new(pkg);
+    let load = Box::new(|target: &str| pkg.borrow_mut().read_bytes(target));
+    let mut reader = Reader::new(view, &styles, limits.max_records, load);
+    reader.images = image_relationships(&rels);
     let body = reader.document(&mut Parser::new(&text, &main))?;
 
     // Headers and footers, each part read once, in the order the sections
     // first name them.
     let raw_sections = std::mem::take(&mut reader.sections);
+    let final_section = reader.final_section;
     let mut sections = Vec::new();
     let (mut headers, mut footers) = (Vec::new(), Vec::new());
     let mut read_parts: HashMap<String, usize> = HashMap::new();
@@ -160,9 +173,8 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
             let index = if let Some(&index) = read_parts.get(&key) {
                 index
             } else {
-                let Some(text) = pkg.read_text(&target.target)? else { continue };
-                let part_rels = pkg.relationships(&target.target)?;
-                reader.images = images.of(&mut pkg, &part_rels)?;
+                let Some(text) = pkg.borrow_mut().read_text(&target.target)? else { continue };
+                reader.images = image_relationships(&pkg.borrow_mut().relationships(&target.target)?);
                 let at = if footer {
                     Location::Footer { section: k + 1, slot }
                 } else {
@@ -182,16 +194,17 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
         }
         sections.push(section);
     }
-    if sections.is_empty() {
+    // A body without its own section properties (Word always writes them)
+    // still ends a section: the last, in default page setup.
+    if !final_section {
         sections.push(Section { columns: 1, ..Section::default() });
     }
 
     let mut notes = |kind: NoteKind| -> Result<Vec<Note>, Error> {
         let rel = if kind == NoteKind::Footnote { "footnotes" } else { "endnotes" };
         let Some(part) = part_of(rel) else { return Ok(Vec::new()) };
-        let Some(text) = pkg.read_text(&part)? else { return Ok(Vec::new()) };
-        let part_rels = pkg.relationships(&part)?;
-        reader.images = images.of(&mut pkg, &part_rels)?;
+        let Some(text) = pkg.borrow_mut().read_text(&part)? else { return Ok(Vec::new()) };
+        reader.images = image_relationships(&pkg.borrow_mut().relationships(&part)?);
         reader.notes(&mut Parser::new(&text, &part), kind)
     };
     let footnotes = notes(NoteKind::Footnote)?;
@@ -208,7 +221,9 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
         ("macro projects", usize::from(macros && rels.iter().any(|r| r.kind == "vbaProject"))),
     ];
     not_compared.retain(|(_, n)| *n > 0);
-    let revisions = reader.revisions;
+    let revisions = std::mem::take(&mut reader.revisions);
+    // The reader borrows the styles, which the document takes.
+    drop(reader);
     Ok(Document {
         view,
         body,
@@ -270,37 +285,10 @@ fn referenced_notes<'d>(
     (keep(footnotes, kept_footnotes), keep(endnotes, kept_endnotes))
 }
 
-/// Image parts by hash, read once per package.
-#[derive(Default)]
-struct Images {
-    hashes: HashMap<String, Option<u64>>,
-}
-
-impl Images {
-    /// The images one part's relationships name, by relationship id.
-    fn of<R: Read + Seek>(
-        &mut self,
-        pkg: &mut Package<R>,
-        rels: &[Relationship],
-    ) -> Result<HashMap<String, Image>, Error> {
-        let mut out = HashMap::new();
-        for r in rels.iter().filter(|r| r.kind == "image") {
-            let image = if r.external {
-                Image::Linked(r.target.clone())
-            } else {
-                let hash = if let Some(hash) = self.hashes.get(&r.target) {
-                    *hash
-                } else {
-                    let hash = pkg.read_bytes(&r.target)?.map(|bytes| fnv(&[&bytes]));
-                    self.hashes.insert(r.target.clone(), hash);
-                    hash
-                };
-                hash.map_or(Image::Missing, Image::Embedded)
-            };
-            out.insert(r.id.clone(), image);
-        }
-        Ok(out)
-    }
+/// The image relationships of one part, by relationship id: the target,
+/// and whether it is external (a linked picture).
+fn image_relationships(rels: &[Relationship]) -> HashMap<String, (String, bool)> {
+    rels.iter().filter(|r| r.kind == "image").map(|r| (r.id.clone(), (r.target.clone(), r.external))).collect()
 }
 
 /// `w:evenAndOddHeaders` in the settings part.
@@ -464,11 +452,75 @@ impl OpenField {
     }
 }
 
-/// Whether the innermost field's own state aside, text inside the fields
-/// `outer` is shown as text and not computed: none of them is in its
-/// instruction or in a computed result.
-fn shows(outer: &[OpenField]) -> bool {
-    outer.iter().all(|f| f.in_result() && !f.in_computed_result())
+/// The fields open in a story, innermost last, with how many are in their
+/// instruction and how many in a computed result kept as they open,
+/// separate, and close: field markers are sibling runs, so the stack may be
+/// deep, and text must not scan it.
+#[derive(Default)]
+struct Fields {
+    open: Vec<OpenField>,
+    in_instruction: usize,
+    in_computed: usize,
+}
+
+impl Fields {
+    fn count(&mut self, f: &OpenField, add: bool) {
+        let (instruction, computed) = (usize::from(!f.in_result()), usize::from(f.in_computed_result()));
+        if add {
+            self.in_instruction += instruction;
+            self.in_computed += computed;
+        } else {
+            self.in_instruction -= instruction;
+            self.in_computed -= computed;
+        }
+    }
+
+    fn push(&mut self, f: OpenField) {
+        self.count(&f, true);
+        self.open.push(f);
+    }
+
+    fn pop(&mut self) -> Option<OpenField> {
+        let f = self.open.pop()?;
+        self.count(&f, false);
+        Some(f)
+    }
+
+    fn len(&self) -> usize {
+        self.open.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    /// The innermost field, to add to its instruction; its part changes
+    /// only through [`Fields::separate`].
+    fn last_mut(&mut self) -> Option<&mut OpenField> {
+        self.open.last_mut()
+    }
+
+    /// The innermost field's result starts.
+    fn separate(&mut self, computed: bool) {
+        let Some(mut f) = self.pop() else { return };
+        f.part = Part::Result { computed };
+        self.push(f);
+    }
+
+    /// Text here is inside a field's instruction: not text.
+    const fn hidden(&self) -> bool {
+        self.in_instruction > 0
+    }
+
+    /// Text here is shown as text and not computed: no open field is in its
+    /// instruction or in a computed result.
+    const fn shows(&self) -> bool {
+        self.in_instruction == 0 && self.in_computed == 0
+    }
+
+    fn ordinals(&self) -> impl Iterator<Item = usize> + '_ {
+        self.open.iter().filter_map(|f| f.ordinal)
+    }
 }
 
 /// What reading a story changes in the reader, to read it again.
@@ -477,6 +529,8 @@ struct Checkpoint<'a> {
     revisions: usize,
     found: BTreeMap<&'static str, usize>,
     sections: usize,
+    written_sections: usize,
+    final_section: bool,
     written_paragraphs: usize,
     written_tables: usize,
     at: Location,
@@ -488,7 +542,8 @@ struct Checkpoint<'a> {
 /// What a drawing, VML picture, or embedded object holds.
 #[derive(Default)]
 struct Found {
-    pictures: Vec<Image>,
+    /// The relationship ids pictures name, resolved only when kept.
+    pictures: Vec<Option<String>>,
     text_boxes: Vec<TextBox>,
     chart: bool,
     smart_art: bool,
@@ -520,7 +575,7 @@ struct Reader<'s> {
     records: usize,
     max_records: usize,
     /// The fields open in the story being read, innermost last.
-    fields: Vec<OpenField>,
+    fields: Fields,
     /// `w:fldChar` begins met so far in the story being read.
     field_begins: usize,
     /// The begins, by ordinal, of the story's fields that never end,
@@ -533,8 +588,26 @@ struct Reader<'s> {
     /// again reads once, so the cost grows with nesting depth, not
     /// exponentially.
     unterminated: HashMap<usize, Vec<usize>>,
-    /// The images the part being read names, by relationship id.
-    images: HashMap<String, Image>,
+    /// The image relationships of the part being read, by id: target and
+    /// whether it is external.
+    images: HashMap<String, (String, bool)>,
+    /// Image parts read, by target: a hash of their bytes, `None` when the
+    /// package does not hold one.
+    hashes: HashMap<String, Option<u64>>,
+    /// Reads a package member's bytes.
+    load: Load<'s>,
+    /// Sections read as written, all changes shown, for revision
+    /// locations: `sections` holds only those in this view.
+    written_sections: usize,
+    /// The body's own section properties were read (and kept).
+    final_section: bool,
+    /// Reading a block-level revision container dropped in this view: its
+    /// content is read as not kept.
+    discarding: bool,
+    /// The begins, by ordinal, of complex fields cut off by the end of the
+    /// `w:fldSimple` they began in: they never end, as fields still open
+    /// at the end of the story never do.
+    unclosed: Vec<usize>,
 }
 
 /// Whether content in a revision container of `kind` stays in `view`.
@@ -567,12 +640,14 @@ fn is_format_change(name: &str) -> bool {
     )
 }
 
-/// A field code as compared: whitespace collapsed, and Word's hidden
+/// A field code as compared: whitespace between words collapsed (not
+/// inside a quoted argument, such as a date format), and Word's hidden
 /// bookmark names (`_Toc247555706`, `_Ref12345`) cut to their prefix,
 /// because Word renames them whenever it rebuilds a table of contents or a
 /// cross-reference.
 fn normalize_instruction(code: &str) -> String {
-    code.split_whitespace()
+    field_words(code)
+        .into_iter()
         .map(|word| match word.strip_prefix('_') {
             Some(rest) => {
                 let name = rest.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -588,6 +663,31 @@ fn normalize_instruction(code: &str) -> String {
         .join(" ")
 }
 
+/// A field code's words: runs of text apart from whitespace, where a
+/// quoted part (`"d MMMM  yyyy"`) is one piece with its spaces kept. An
+/// unclosed quote runs to the end of the code.
+fn field_words(code: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = None;
+    let mut quoted = false;
+    for (at, c) in code.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if c.is_whitespace() && !quoted {
+            if let Some(from) = start.take() {
+                out.push(&code[from..at]);
+            }
+        } else if start.is_none() {
+            start = Some(at);
+        }
+    }
+    if let Some(from) = start {
+        out.push(&code[from..]);
+    }
+    out
+}
+
 /// Whether a field's result is computed content: its type (the first word
 /// of its code) is one of [`COMPUTED_FIELDS`].
 fn is_computed(instruction: &str) -> bool {
@@ -595,7 +695,7 @@ fn is_computed(instruction: &str) -> bool {
 }
 
 impl<'s> Reader<'s> {
-    fn new(view: View, styles: &'s [Style], max_records: usize) -> Self {
+    fn new(view: View, styles: &'s [Style], max_records: usize, load: Load<'s>) -> Self {
         Reader {
             view,
             styles,
@@ -609,12 +709,18 @@ impl<'s> Reader<'s> {
             // The styles kept are records too.
             records: styles.len(),
             max_records,
-            fields: Vec::new(),
+            fields: Fields::default(),
             field_begins: 0,
             ignored: Vec::new(),
             stories: 0,
             unterminated: HashMap::new(),
             images: HashMap::new(),
+            hashes: HashMap::new(),
+            load,
+            written_sections: 0,
+            final_section: false,
+            discarding: false,
+            unclosed: Vec::new(),
         }
     }
 
@@ -624,6 +730,8 @@ impl<'s> Reader<'s> {
             revisions: self.revisions.len(),
             found: self.found.clone(),
             sections: self.sections.len(),
+            written_sections: self.written_sections,
+            final_section: self.final_section,
             written_paragraphs: self.written_paragraphs,
             written_tables: self.written_tables,
             at: self.at,
@@ -638,6 +746,8 @@ impl<'s> Reader<'s> {
         self.revisions.truncate(c.revisions);
         self.found = c.found;
         self.sections.truncate(c.sections);
+        self.written_sections = c.written_sections;
+        self.final_section = c.final_section;
         self.written_paragraphs = c.written_paragraphs;
         self.written_tables = c.written_tables;
         self.at = c.at;
@@ -661,20 +771,23 @@ impl<'s> Reader<'s> {
             std::mem::take(&mut self.fields),
             std::mem::replace(&mut self.field_begins, 0),
             std::mem::replace(&mut self.ignored, known),
+            std::mem::take(&mut self.unclosed),
         );
         let start = self.checkpoint(p);
         let mut out = read(self, p);
-        if out.is_ok() && !self.fields.is_empty() {
+        if out.is_ok() && (!self.fields.is_empty() || !self.unclosed.is_empty()) {
             let mut ignored = std::mem::take(&mut self.ignored);
-            ignored.extend(self.fields.iter().filter_map(|f| f.ordinal));
+            ignored.extend(self.fields.ordinals());
+            ignored.append(&mut self.unclosed);
             ignored.sort_unstable();
             ignored.dedup();
             self.unterminated.insert(story, ignored.clone());
             self.restore(p, start);
-            (self.fields, self.field_begins, self.ignored) = (Vec::new(), 0, ignored);
+            (self.fields, self.field_begins, self.ignored) = (Fields::default(), 0, ignored);
+            self.unclosed.clear();
             out = read(self, p);
         }
-        (self.fields, self.field_begins, self.ignored) = saved;
+        (self.fields, self.field_begins, self.ignored, self.unclosed) = saved;
         out
     }
 
@@ -871,7 +984,8 @@ impl<'s> Reader<'s> {
             "AlternateContent" => self.alternate_blocks(p, body, out, pending)?,
             "sectPr" => {
                 if body {
-                    self.at = Location::Section { section: self.sections.len() + 1 };
+                    self.at = Location::Section { section: self.written_sections + 1 };
+                    self.final_section = true;
                 }
                 let section = self.section_properties(p)?;
                 self.sections.push(section);
@@ -890,12 +1004,16 @@ impl<'s> Reader<'s> {
                 } else {
                     // Read and dropped, so locations and counts stay those
                     // of the document as written.
+                    // Their content is not kept, so a field begun in them
+                    // is not in this view (its markers still count).
                     let (mut gone, mut gone_pending) = (Vec::new(), None);
-                    let sections = self.sections.len();
+                    let saved =
+                        (self.sections.len(), self.final_section, std::mem::replace(&mut self.discarding, true));
                     self.blocks_into(p, body, &mut gone, &mut gone_pending)?;
                     // Their section breaks go with them, so the section
                     // runs on (unverified: TODO.md "Verification").
-                    self.sections.truncate(sections);
+                    self.sections.truncate(saved.0);
+                    (self.final_section, self.discarding) = (saved.1, saved.2);
                 }
                 // An empty container stays where it began.
                 self.awaiting.retain(|&i| i != index);
@@ -932,6 +1050,7 @@ impl<'s> Reader<'s> {
     /// A section's properties (`w:sectPr`, just started). Formatting
     /// revisions in it are counted and their old properties skipped.
     fn section_properties(&mut self, p: &mut Parser<'_>) -> Result<RawSection, Error> {
+        self.written_sections += 1;
         let mut section = Section { columns: 1, ..Section::default() };
         let mut references = Vec::new();
         let number = |e: &Element, name: &str| e.attr(name).and_then(|v| v.parse::<i64>().ok());
@@ -1015,7 +1134,7 @@ impl<'s> Reader<'s> {
                 Event::Start(e) if e.name == "pPr" => {
                     self.paragraph_properties(p, &mut paragraph, &mut own_outline, &mut mark)?;
                 }
-                Event::Start(e) => self.inline(p, &e, true, &mut paragraph, &mut Vec::new())?,
+                Event::Start(e) => self.inline(p, &e, !self.discarding, &mut paragraph, &mut Vec::new())?,
                 Event::End(_) => break,
                 Event::Text(_) => {}
                 Event::Eof => return Err(ends_early()),
@@ -1159,8 +1278,15 @@ impl<'s> Reader<'s> {
                 self.field_code(e.attr("instr").unwrap_or_default(), keep);
                 self.field_separate(para);
                 self.inline_children(p, keep, para, open)?;
-                // Fields begun inside and never ended end with it.
-                while self.fields.len() > depth {
+                // A complex field begun inside and not ended there never
+                // ends: the story is read again without its begin, so it
+                // hides none of the text after it.
+                while self.fields.len() > depth + 1 {
+                    if let Some(ordinal) = self.fields.pop().and_then(|f| f.ordinal) {
+                        self.unclosed.push(ordinal);
+                    }
+                }
+                if self.fields.len() > depth {
                     self.field_end(para);
                 }
             }
@@ -1211,13 +1337,13 @@ impl<'s> Reader<'s> {
     /// Text inside a field's instruction (a nested field's result) is not
     /// text.
     fn push_text(&self, piece: &str, keep: bool, para: &mut Paragraph, open: &mut [(RevisionKind, String)]) {
-        if self.fields.iter().any(|f| !f.in_result()) {
+        if self.fields.hidden() {
             return;
         }
         if keep {
             let start = para.text.len();
             para.text.push_str(piece);
-            if !piece.is_empty() && !shows(&self.fields) {
+            if !piece.is_empty() && !self.fields.shows() {
                 match para.computed.last_mut() {
                     Some(r) if r.end == start => r.end = para.text.len(),
                     _ => para.computed.push(start..para.text.len()),
@@ -1249,14 +1375,18 @@ impl<'s> Reader<'s> {
     /// The innermost field's result starts here: the field is recorded in
     /// the paragraph when it is in this view and its result is shown.
     fn field_separate(&mut self, para: &mut Paragraph) {
-        let Some((f, outer)) = self.fields.split_last_mut() else { return };
+        let Some(f) = self.fields.last_mut() else { return };
         if f.in_result() {
             return;
         }
         let instruction = normalize_instruction(&f.instruction);
         let computed = f.holds_computed || is_computed(&instruction);
-        f.part = Part::Result { computed };
-        if f.kept && shows(outer) {
+        let kept = f.kept;
+        // The innermost field is in its instruction: the fields around it
+        // show text when it is the only one so and none is computed.
+        let outer_shows = self.fields.in_instruction == 1 && self.fields.in_computed == 0;
+        self.fields.separate(computed);
+        if kept && outer_shows {
             para.fields.push(Field { computed, instruction, at: para.text.len() });
         }
     }
@@ -1280,7 +1410,7 @@ impl<'s> Reader<'s> {
                 }
             }
             _ => {
-                if !f.in_result() && f.kept && shows(&self.fields) {
+                if !f.in_result() && f.kept && self.fields.shows() {
                     para.fields.push(Field { computed, instruction, at: para.text.len() });
                 }
             }
@@ -1391,7 +1521,10 @@ impl<'s> Reader<'s> {
         } else if found.pictures.is_empty() && found.text_boxes.is_empty() {
             self.found("shapes");
         } else {
-            para.pictures.append(&mut found.pictures);
+            for id in found.pictures {
+                let image = self.image(id.as_deref())?;
+                para.pictures.push(image);
+            }
         }
         para.text_boxes.append(&mut found.text_boxes);
         Ok(())
@@ -1412,13 +1545,13 @@ impl<'s> Reader<'s> {
                     "AlternateContent" => self.alternate_object(p, in_pic, found)?,
                     "blip" if in_pic => {
                         let id = e.prefixed_attr("embed").or_else(|| e.prefixed_attr("link"));
-                        found.pictures.push(self.image(id));
+                        found.pictures.push(id.map(str::to_owned));
                         p.skip_element()?;
                     }
                     // A VML picture.
                     "imagedata" => {
                         let id = e.prefixed_attr("id").or_else(|| e.attr("relid"));
-                        found.pictures.push(self.image(id));
+                        found.pictures.push(id.map(str::to_owned));
                         p.skip_element()?;
                     }
                     "chart" => {
@@ -1463,9 +1596,22 @@ impl<'s> Reader<'s> {
         }
     }
 
-    /// The image a relationship id names in the part being read.
-    fn image(&self, id: Option<&str>) -> Image {
-        id.and_then(|id| self.images.get(id)).cloned().unwrap_or(Image::Missing)
+    /// The image a relationship id names in the part being read; an image
+    /// part is read (within the package's limits) and hashed once.
+    fn image(&mut self, id: Option<&str>) -> Result<Image, Error> {
+        let Some((target, external)) = id.and_then(|id| self.images.get(id)) else { return Ok(Image::Missing) };
+        if *external {
+            return Ok(Image::Linked(target.clone()));
+        }
+        let hash = if let Some(&hash) = self.hashes.get(target) {
+            hash
+        } else {
+            let target = target.clone();
+            let hash = (self.load)(&target)?.map(|bytes| fnv(&[&bytes]));
+            self.hashes.insert(target, hash);
+            hash
+        };
+        Ok(hash.map_or(Image::Missing, Image::Embedded))
     }
 
     /// A table, or `None` when tracked row changes remove every row in
@@ -1700,12 +1846,14 @@ fn flush(out: &mut Vec<Block>, pending: &mut Option<Paragraph>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reader, View};
+    use super::{Reader, View, normalize_instruction};
     use crate::xml::Parser;
     use crate::{Error, ErrorCode};
 
     fn body_of(xml: &str) -> Result<usize, Error> {
-        Reader::new(View::Accept, &[], 100).document(&mut Parser::new(xml, "word/document.xml")).map(|b| b.len())
+        Reader::new(View::Accept, &[], 100, Box::new(|_| Ok(None)))
+            .document(&mut Parser::new(xml, "word/document.xml"))
+            .map(|b| b.len())
     }
 
     #[test]
@@ -1719,5 +1867,14 @@ mod tests {
         // A body nested deeper is not the document's body.
         let nested = body_of(&format!("<w:document {ns}><w:x><w:body>{p}</w:body></w:x></w:document>")).unwrap_err();
         assert_eq!(nested.code, ErrorCode::InvalidXml);
+    }
+
+    #[test]
+    fn spaces_inside_a_quoted_field_argument_are_kept() {
+        let date = normalize_instruction;
+        assert_eq!(date(r#" DATE  \@ "d MMMM yyyy" "#), r#"DATE \@ "d MMMM yyyy""#);
+        assert_ne!(date(r#"DATE \@ "MMMM  d, yyyy""#), date(r#"DATE \@ "MMMM d, yyyy""#));
+        assert_eq!(date(r"REF _Ref12345 \h"), r"REF _Ref \h");
+        assert_eq!(date(r#"QUOTE "open  to the end"#), r#"QUOTE "open  to the end"#);
     }
 }

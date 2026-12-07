@@ -269,7 +269,7 @@ impl Paragraph {
     /// The text compared: each computed field's result replaced by its
     /// instruction, so a result Word recomputes is no difference.
     pub fn content(&self) -> Cow<'_, str> {
-        if self.computed.is_empty() && !self.fields.iter().any(|f| f.computed) {
+        if self.computed.is_empty() && !self.has_computed_field() {
             return Cow::Borrowed(&self.text);
         }
         let mut out = String::with_capacity(self.text.len());
@@ -305,15 +305,31 @@ impl Paragraph {
         Cow::Owned(out)
     }
 
-    /// No text, picture, or text box: not compared.
+    /// No text, picture, text box, note reference, or computed field (whose
+    /// result may be empty as saved): not compared.
     pub fn is_blank(&self) -> bool {
-        self.text.trim().is_empty() && self.pictures.is_empty() && self.text_boxes.is_empty()
+        self.text.trim().is_empty()
+            && self.pictures.is_empty()
+            && self.text_boxes.is_empty()
+            && self.notes.is_empty()
+            && !self.has_computed_field()
+    }
+
+    /// Holds a computed field's instruction, which [`Paragraph::content`]
+    /// shows even when the field's saved result is empty.
+    pub fn has_computed_field(&self) -> bool {
+        self.fields.iter().any(|f| f.computed)
     }
 
     /// Text that is all computed field results, such as an entry of a
-    /// table of contents: any difference in it is computed.
+    /// table of contents: any difference in it is computed. A note
+    /// reference, picture, or text box is more than that.
     pub fn is_computed_only(&self) -> bool {
-        !self.is_blank() && self.pictures.is_empty() && self.text_boxes.is_empty() && self.content().trim().is_empty()
+        !self.is_blank()
+            && self.pictures.is_empty()
+            && self.text_boxes.is_empty()
+            && self.notes.is_empty()
+            && self.content().trim().is_empty()
     }
 
     /// `later` run on after this paragraph, its paragraph mark removed:
@@ -397,7 +413,15 @@ impl Cell {
     /// The cell's paragraphs, nested tables included, joined by newlines.
     pub fn text(&self) -> String {
         let mut parts = Vec::new();
-        collect_text(&self.blocks, &mut parts);
+        collect(&self.blocks, &|p| p.text.clone(), &mut parts);
+        parts.join("\n")
+    }
+
+    /// What the cell compares: as [`Cell::text`], with each paragraph's
+    /// [`Paragraph::content`].
+    pub fn content(&self) -> String {
+        let mut parts = Vec::new();
+        collect(&self.blocks, &|p| p.content().into_owned(), &mut parts);
         parts.join("\n")
     }
 }
@@ -409,13 +433,15 @@ impl Table {
     }
 }
 
-fn collect_text(blocks: &[Block], out: &mut Vec<String>) {
+/// `each` of the paragraphs in `blocks`, nested tables included, not text
+/// boxes.
+fn collect(blocks: &[Block], each: &dyn Fn(&Paragraph) -> String, out: &mut Vec<String>) {
     for block in blocks {
         match block {
-            Block::Paragraph(p) => out.push(p.text.clone()),
+            Block::Paragraph(p) => out.push(each(p)),
             Block::Table(t) => {
                 for cell in t.rows.iter().flat_map(|r| &r.cells) {
-                    collect_text(&cell.blocks, out);
+                    collect(&cell.blocks, each, out);
                 }
             }
         }

@@ -312,22 +312,26 @@ def word_pids() -> set[int]:
     return {int(row[1]) for row in csv.reader(io.StringIO(listed)) if len(row) > 1 and row[1].isdigit()}
 
 
-def wait_for_exit(pids: set[int], seconds: float = 60) -> None:
+def wait_for_exit(pids: set[int], seconds: float = 60) -> set[int]:
     """Waits for processes to end, so nothing they write on quitting comes
-    after what the script restores."""
+    after what the script restores. Returns those still running when the
+    wait ran out."""
     import win32api
     import win32con
     import win32event
 
+    running: set[int] = set()
     for pid in pids:
         try:
             handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
         except Exception:  # noqa: BLE001 - it has already ended
             continue
         try:
-            win32event.WaitForSingleObject(handle, int(seconds * 1000))
+            if win32event.WaitForSingleObject(handle, int(seconds * 1000)) != win32event.WAIT_OBJECT_0:
+                running.add(pid)
         finally:
             win32api.CloseHandle(handle)
+    return running
 
 
 def personal_strings(user_names: list[str]) -> dict[str, str]:
@@ -445,6 +449,7 @@ def write(win32, work: Path) -> int:
     signers = [str(name[0])] if name else []
     notes: list[str] = []
     outputs = [(work / "word-saved.docx", False), (work / "word-tracked.docx", True)]
+    still_running: set[int] = set()
     try:
         app.Visible = False
         app.DisplayAlerts = WD_ALERTS_NONE
@@ -457,9 +462,18 @@ def write(win32, work: Path) -> int:
             if app.Documents.Count == 0:
                 app.Quit(WD_DO_NOT_SAVE)
                 del app
-                wait_for_exit(ours)
+                still_running = wait_for_exit(ours)
         finally:
+            # Restored even so: a Word still running may write its user
+            # name again when it quits, which is reported below.
             restore_office_user_info(user_info)
+    if still_running:
+        print(
+            f"Word (pid {', '.join(map(str, sorted(still_running)))}) did not exit within 60 s: "
+            "the Office user name and initials were restored before it quit and may be overwritten; "
+            f"check them under HKCU\\{USER_INFO} once it has quit"
+        )
+        return 1
     needles = personal_strings(signers)
     problems = [p for saved, _ in outputs for p in leaks(saved.name, saved.read_bytes(), needles)]
     if problems:

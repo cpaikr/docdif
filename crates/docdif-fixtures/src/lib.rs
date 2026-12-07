@@ -95,6 +95,8 @@ pub struct RawDocument {
     relationships: Vec<Extra>,
     media: Vec<(String, Vec<u8>)>,
     macro_enabled: bool,
+    /// No `w:sectPr` of the body's own.
+    no_final_section: bool,
 }
 
 impl RawDocument {
@@ -192,9 +194,16 @@ impl RawDocument {
 
     /// An image part `word/media/<name>` holding `bytes`, related from the
     /// part `source` (`document.xml`, `footnotes.xml`, a header's file) as
-    /// `id`.
+    /// `id`. The name's extension gives its content type: `png`, `jpg` or
+    /// `jpeg`, `gif`, `bmp`, `tif` or `tiff`, `emf`, or `wmf`.
+    ///
+    /// # Panics
+    ///
+    /// For another extension, which would leave the part with no content
+    /// type.
     #[must_use]
     pub fn image(mut self, source: &str, id: &str, name: &str, bytes: &[u8]) -> Self {
+        assert!(image_type(name).is_some(), "no content type for the image {name}");
         if !self.media.iter().any(|(n, _)| n == name) {
             self.media.push((name.to_owned(), bytes.to_vec()));
         }
@@ -219,6 +228,15 @@ impl RawDocument {
             target: target.to_owned(),
             external: true,
         });
+        self
+    }
+
+    /// Without the body's own section properties (Word always writes them),
+    /// so the body ends with its last block. Headers and footers given by
+    /// kind are then referenced by no section.
+    #[must_use]
+    pub fn no_final_section(mut self) -> Self {
+        self.no_final_section = true;
         self
     }
 
@@ -310,8 +328,11 @@ impl RawDocument {
             r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
             r#"<Default Extension="xml" ContentType="application/xml"/>"#,
         ));
-        if !self.media.is_empty() {
-            types.push_str(r#"<Default Extension="png" ContentType="image/png"/>"#);
+        let mut extensions: Vec<(&str, &str)> = self.media.iter().filter_map(|(name, _)| image_type(name)).collect();
+        extensions.sort_unstable();
+        extensions.dedup();
+        for (extension, content_type) in extensions {
+            types.push_str(&format!(r#"<Default Extension="{extension}" ContentType="{content_type}"/>"#));
         }
         types.push_str(&format!(r#"<Override PartName="/word/document.xml" ContentType="{main_type}"/>"#));
         for p in &parts {
@@ -328,8 +349,24 @@ impl RawDocument {
             format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{PKG_REL}">"#);
         let mut references = String::new();
         let mut kinds = self.headers.iter().map(|(_, kind, _)| *kind);
+        // Numbered ids skip those a test names, so no two relationships
+        // share one.
+        let named: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| p.id.as_deref())
+            .chain(self.relationships.iter().filter(|r| r.source == "document.xml").map(|r| r.id.as_str()))
+            .collect();
+        let mut next = 0;
         for (i, p) in parts.iter().enumerate() {
-            let id = p.id.clone().unwrap_or_else(|| format!("rId{}", i + 1));
+            let id = p.id.clone().unwrap_or_else(|| {
+                next = next.max(i + 1);
+                while named.contains(&format!("rId{next}").as_str()) {
+                    next += 1;
+                }
+                let id = format!("rId{next}");
+                next += 1;
+                id
+            });
             doc_rels.push_str(&format!(r#"<Relationship Id="{id}" Type="{REL}/{}" Target="{}"/>"#, p.rel, p.file));
             if (p.rel == "header" || p.rel == "footer") && p.id.is_none() {
                 let kind = kinds.next().expect("one kind per header or footer");
@@ -346,8 +383,13 @@ impl RawDocument {
         let title_page =
             if self.headers.iter().any(|(_, kind, _)| *kind == HeaderType::First) { "<w:titlePg/>" } else { "" };
         let section = self.section.as_deref().unwrap_or(DEFAULT_PAGE);
+        let final_section = if self.no_final_section {
+            String::new()
+        } else {
+            format!("<w:sectPr>{references}{section}{title_page}</w:sectPr>")
+        };
         let document = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {NAMESPACES}><w:body>{}<w:sectPr>{references}{section}{title_page}</w:sectPr></w:body></w:document>"#,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {NAMESPACES}><w:body>{}{final_section}</w:body></w:document>"#,
             self.body
         );
 
@@ -384,6 +426,24 @@ impl RawDocument {
         }
         zip.finish().expect("writing to memory").into_inner()
     }
+}
+
+/// The extension of an image file name and its content type, for those
+/// Word stores.
+fn image_type(name: &str) -> Option<(&'static str, &'static str)> {
+    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => ("png", "image/png"),
+        "jpg" => ("jpg", "image/jpeg"),
+        "jpeg" => ("jpeg", "image/jpeg"),
+        "gif" => ("gif", "image/gif"),
+        "bmp" => ("bmp", "image/bmp"),
+        "tif" => ("tif", "image/tiff"),
+        "tiff" => ("tiff", "image/tiff"),
+        "emf" => ("emf", "image/x-emf"),
+        "wmf" => ("wmf", "image/x-wmf"),
+        _ => return None,
+    })
 }
 
 /// The default page: A4 portrait with 2.5 cm margins, in twentieths of a
@@ -506,6 +566,8 @@ pub struct Content {
     pub header: String,
     /// Section 1's first-page header (section 1 has `w:titlePg`).
     pub first_header: String,
+    /// The default footer's text before its page number.
+    pub footer: String,
     /// The cached result of the PAGE field in the default footer.
     pub page: String,
     pub text_box: String,
@@ -528,6 +590,7 @@ impl Default for Content {
             endnote: "서명일은 마지막 당사자가 서명한 날로 한다.".to_owned(),
             header: "Bindery service agreement".to_owned(),
             first_header: "Harbour Library".to_owned(),
+            footer: "Page ".to_owned(),
             page: "1".to_owned(),
             text_box: "Courier route: north gate".to_owned(),
             picture: [200, 40, 40],
@@ -582,7 +645,7 @@ pub fn content(c: &Content) -> RawDocument {
         .endnotes(&notes_xml("endnote", &[("1", &c.endnote)]))
         .header_part("rIdH1", &paragraph(&c.header))
         .header_part("rIdH2", &paragraph(&c.first_header))
-        .footer_part("rIdF1", &p(&format!("{}{}", run("Page "), field_runs(r"PAGE \* MERGEFORMAT", &c.page))))
+        .footer_part("rIdF1", &p(&format!("{}{}", run(&c.footer), field_runs(r"PAGE \* MERGEFORMAT", &c.page))))
         .image("document.xml", "rIdImg1", "image1.png", &png(c.picture))
 }
 
@@ -770,6 +833,41 @@ mod tests {
         let m = members(doc.to_bytes());
         let rels = member(&m, "word/_rels/footnotes.xml.rels");
         assert!(rels.contains(r#"Target="media/a.png""#) && rels.contains(r#"TargetMode="External""#), "{rels}");
+    }
+
+    #[test]
+    fn each_image_extension_has_its_content_type() {
+        let doc = RawDocument::new("").image("document.xml", "rIdA", "a.png", &png([1, 2, 3])).image(
+            "document.xml",
+            "rIdB",
+            "photo.JPG",
+            b"not really a jpeg",
+        );
+        let types = member(&members(doc.to_bytes()), "[Content_Types].xml");
+        assert!(types.contains(r#"<Default Extension="png" ContentType="image/png"/>"#), "{types}");
+        assert!(types.contains(r#"<Default Extension="jpg" ContentType="image/jpeg"/>"#), "{types}");
+        let unknown = std::panic::catch_unwind(|| RawDocument::new("").image("document.xml", "rIdC", "a.xyz", b""));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn numbered_relationship_ids_skip_the_ones_a_test_names() {
+        let doc = RawDocument::new(&super::paragraph("Body"))
+            .header(HeaderType::Default, &super::paragraph("H"))
+            .header_part("rId1", &super::paragraph("Named"))
+            .image("document.xml", "rId2", "a.png", &png([1, 2, 3]));
+        let rels = member(&members(doc.to_bytes()), "word/_rels/document.xml.rels");
+        let ids: Vec<&str> = rels.split(r#"Id=""#).skip(1).map(|r| &r[..r.find('"').unwrap()]).collect();
+        assert_eq!(ids, ["rId3", "rId1", "rId2"]);
+        // Without names, the ids are numbered as before.
+        let plain = member(&members(notes().to_bytes()), "word/_rels/document.xml.rels");
+        assert!(plain.contains(r#"Id="rId1" Type"#) && plain.contains(r#"Id="rId3" Type"#), "{plain}");
+    }
+
+    #[test]
+    fn a_document_may_have_no_final_section() {
+        let doc = RawDocument::new(&super::paragraph("Body")).no_final_section();
+        assert!(!member(&members(doc.to_bytes()), "word/document.xml").contains("sectPr"));
     }
 
     #[test]

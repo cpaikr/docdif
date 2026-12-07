@@ -760,11 +760,12 @@ fn output_never_replaces_a_compared_document() {
 // --- M2 kinds ---
 
 /// The content fixture and a variant with a changed footnote, header,
-/// picture, text box, and second section, and a recomputed date.
+/// footer, picture, text box, and second section, and a recomputed date.
 fn content_pair(dir: &Path) -> (String, String) {
     let changed = Content {
         footnote: "Fees include tax.".into(),
         header: "Bindery services agreement".into(),
+        footer: "Sheet ".into(),
         picture: [40, 40, 200],
         text_box: "Courier route: south gate".into(),
         date: "8 December 2026".into(),
@@ -783,7 +784,10 @@ fn compare_lists_notes_headers_pictures_text_boxes_and_sections() {
     let (base, other) = content_pair(&dir);
     let env = success(&docdif(["compare", &base, &other]), "compare");
     let r = &env["result"];
-    assert_eq!(r["summary"]["changes"], json!({"header": 1, "note": 1, "picture": 1, "section": 1, "textbox": 1}));
+    assert_eq!(
+        r["summary"]["changes"],
+        json!({"footer": 1, "header": 1, "note": 1, "picture": 1, "section": 1, "textbox": 1})
+    );
     // The recomputed date is counted, not listed.
     assert_eq!(r["summary"]["computed"], 1);
     let ids: Vec<&str> = r["changes"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
@@ -794,6 +798,7 @@ fn compare_lists_notes_headers_pictures_text_boxes_and_sections() {
             "body:p4:p4:x1-1",
             "note:f1:f1:note",
             "header:s1.default:s1.default:header",
+            "footer:s1.default:s1.default:footer",
             "section:s2:s2:section"
         ]
     );
@@ -801,6 +806,7 @@ fn compare_lists_notes_headers_pictures_text_boxes_and_sections() {
     assert_eq!(note["base"], json!({"paragraph": 2, "footnote": 1, "text": "Fees exclude tax."}));
     let header = &r["changes"][3];
     assert_eq!(header["other"], json!({"section": 1, "type": "default", "text": "Bindery services agreement"}));
+    assert_eq!(r["changes"][4]["other"], json!({"section": 1, "type": "default", "text": "Sheet 1"}));
     assert!(r["changes"][0]["other"]["image"].as_str().unwrap().starts_with("fnv1a64:"));
 
     // --kind takes the new kinds; the rest are counted as omitted.
@@ -808,14 +814,22 @@ fn compare_lists_notes_headers_pictures_text_boxes_and_sections() {
     let kinds: Vec<&str> =
         only["result"]["changes"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["note", "header"]);
-    assert_eq!(only["result"]["omitted"], json!({"picture": 1, "section": 1, "textbox": 1}));
+    assert_eq!(only["result"]["omitted"], json!({"footer": 1, "picture": 1, "section": 1, "textbox": 1}));
+    // Each new kind alone: its one change, and the rest omitted.
+    let all = json!({"footer": 1, "header": 1, "note": 1, "picture": 1, "section": 1, "textbox": 1});
     for kind in ["footer", "picture", "textbox", "section"] {
-        success(&docdif(["compare", &base, &other, "--kind", kind]), "compare");
+        let env = success(&docdif(["compare", &base, &other, "--kind", kind]), "compare");
+        let changes = env["result"]["changes"].as_array().unwrap();
+        let kinds: Vec<&str> = changes.iter().map(|c| c["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, [kind]);
+        let mut omitted = all.clone();
+        omitted.as_object_mut().unwrap().remove(kind);
+        assert_eq!(env["result"]["omitted"], omitted, "{kind}");
     }
 
     let text = docdif(["compare", &base, &other, "--format", "text"]);
     let text = listing(&text);
-    assert!(text.lines().next().unwrap().ends_with("; 5 change(s) listed; 1 computed"), "{text}");
+    assert!(text.lines().next().unwrap().ends_with("; 6 change(s) listed; 1 computed"), "{text}");
     for line in [
         "picture   changed   p3i1 -> p3i1  [Bindery service agreement]",
         "textbox   changed   p4x1 -> p4x1  [Bindery service agreement]",

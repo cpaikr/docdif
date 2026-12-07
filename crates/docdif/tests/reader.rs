@@ -857,3 +857,94 @@ fn a_section_break_on_a_removed_paragraph_mark_is_gone_with_it() {
     assert_eq!(read(&doc, View::Accept).sections.len(), 2);
     assert_eq!(read(&doc, View::Reject).sections.len(), 1);
 }
+
+#[test]
+fn a_body_without_its_own_section_properties_still_ends_a_section() {
+    let landscape = r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#;
+    let body = format!(r"<w:p><w:pPr>{landscape}</w:pPr><w:r><w:t>one</w:t></w:r></w:p>{}", paragraph("two"));
+    let doc = read(&RawDocument::new(&body).no_final_section(), View::Accept);
+    let landscape: Vec<bool> = doc.sections.iter().map(|s| s.landscape).collect();
+    assert_eq!(landscape, [true, false]);
+    // With its own, the body's section is that one, not an extra.
+    assert_eq!(read(&RawDocument::new(&body), View::Accept).sections.len(), 2);
+    assert_eq!(read(&RawDocument::new(&paragraph("one")).no_final_section(), View::Accept).sections.len(), 1);
+}
+
+#[test]
+fn a_section_revision_is_at_the_section_as_written_in_both_views() {
+    // The first section break goes with a deleted paragraph mark when
+    // accepting; the final section's change is in section 2 as written.
+    let landscape = r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#;
+    let body = format!(
+        r"<w:p><w:pPr><w:rPr><w:del {BY}/></w:rPr>{landscape}</w:pPr><w:r><w:t>one </w:t></w:r></w:p>{}",
+        paragraph("two")
+    );
+    let changed = format!(r#"<w:pgSz w:w="11906" w:h="16838"/><w:sectPrChange {BY}><w:sectPr/></w:sectPrChange>"#);
+    let doc = RawDocument::new(&body).section(&changed);
+    for view in [View::Accept, View::Reject] {
+        let at: Vec<Location> =
+            read(&doc, view).revisions.iter().filter(|r| r.kind == RevisionKind::Format).map(|r| r.at).collect();
+        assert_eq!(at, [Location::Section { section: 2 }], "{view:?}");
+    }
+}
+
+#[test]
+fn a_field_begun_in_a_block_gone_in_the_view_marks_nothing_computed() {
+    // Unverified in a Word-saved document (TODO.md "Verification").
+    let body = format!(
+        "<w:ins {BY}><w:p>{BEGIN}{}{SEPARATE}{}</w:p></w:ins><w:p>{}{END}</w:p>{}",
+        instr(r#"TOC \o "1-3""#),
+        run("Scope\t1"),
+        run("Fees\t2"),
+        paragraph("After")
+    );
+    let doc = RawDocument::new(&body);
+    assert_eq!(
+        fields_of(&read(&doc, View::Reject)),
+        [("Fees\t2".to_owned(), vec![], vec![]), ("After".to_owned(), vec![], vec![])]
+    );
+    let accepted = fields_of(&read(&doc, View::Accept));
+    assert_eq!(accepted[1], ("Fees\t2".to_owned(), vec![(0, 6)], vec![]));
+}
+
+#[test]
+fn a_complex_field_left_open_in_a_simple_field_hides_nothing() {
+    let body = format!(
+        r#"<w:p><w:fldSimple w:instr=" MERGEFIELD Name ">{BEGIN}{}</w:fldSimple>{}</w:p>"#,
+        run("Quill Bindery"),
+        run(" signs.")
+    );
+    for view in [View::Accept, View::Reject] {
+        let got = fields_of(&read(&RawDocument::new(&body), view));
+        assert_eq!(got, [("Quill Bindery signs.".to_owned(), vec![], vec![("MERGEFIELD Name".to_owned(), false)])]);
+    }
+}
+
+#[test]
+fn an_image_part_is_read_only_for_a_picture_kept() {
+    let big = vec![7u8; 64 * 1024];
+    let limits = docdif::Limits { max_member_bytes: 32 * 1024, ..docdif::Limits::default() };
+    let read_with = |body: &str| {
+        let doc = RawDocument::new(body).image("document.xml", "rIdImg1", "big.png", &big);
+        docdif::docx::read_bytes_with(doc.to_bytes(), View::Accept, &limits)
+    };
+    // A relationship nothing uses, and a picture deleted in this view.
+    assert!(read_with(&paragraph("Text only.")).is_ok());
+    assert!(read_with(&format!("<w:p><w:del {BY}>{}</w:del></w:p>", picture_run("rIdImg1"))).is_ok());
+    // A picture kept still reads its image within the limits.
+    let err = read_with(&format!("<w:p>{}</w:p>", picture_run("rIdImg1"))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArchive);
+}
+
+#[test]
+fn many_fields_open_at_once_read_in_linear_time() {
+    // Field markers are sibling runs: nesting them costs no XML depth.
+    // About 4 s in a debug build; the quadratic rescan it replaced took 23 s.
+    let n = 50_000;
+    let open = format!("{BEGIN}{}{SEPARATE}{}", instr("QUOTE x"), run("x"));
+    let body = format!("<w:p>{}{}</w:p>", open.repeat(n), END.repeat(n));
+    let start = std::time::Instant::now();
+    let doc = read(&RawDocument::new(&body), View::Accept);
+    assert_eq!(doc.paragraphs().next().unwrap().text.len(), n);
+    assert!(start.elapsed() < std::time::Duration::from_secs(15), "{:?}", start.elapsed());
+}

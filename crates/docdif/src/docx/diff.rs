@@ -4,31 +4,36 @@
 //! - **Blocks** (paragraphs and tables) align as one sequence
 //!   ([`crate::align`]). A heading's label is its normalized text with any
 //!   typed number (제3조, 1.1, (a)) dropped; every block's tokens are its
-//!   words. Blank paragraphs are not compared. Blocks left unpaired on both
-//!   sides then pair by similarity wherever they sit, so a paragraph moved
-//!   and edited is one paragraph. A pair outside the longest in-order run
-//!   moved.
+//!   words as compared (computed results as their instructions) and, for a
+//!   paragraph, its note references by kind. Blank paragraphs (no text,
+//!   object, note reference, or computed field) are not compared. Blocks
+//!   left unpaired on both sides then pair by similarity wherever they sit,
+//!   so a paragraph moved and edited is one paragraph. A pair outside the
+//!   longest in-order run moved.
 //! - **Tables** that pair align their columns by header and content, then
 //!   their rows the same way as blocks, each row described by its cells in
 //!   aligned columns, so reordered columns are one moved column and leave
-//!   the rows' pairing alone; cells then compare by text. A blank table,
-//!   row, or column pairs with a blank one.
+//!   the rows' pairing alone; cells then compare by content, as paragraphs
+//!   do. A blank table, row, or column pairs with a blank one.
 //! - **Text** compares exactly; a changed paragraph or cell carries both
 //!   texts and the changed words ([`crate::textdiff`]). A computed field's
 //!   result (a page number, a table of contents) compares by the field's
 //!   instruction ([`Paragraph::content`]): a pair that differs only there,
-//!   and a paragraph only one side has that is all computed results, is
-//!   counted in `summary.computed` and not listed.
+//!   and a paragraph only one side has (or that meets a table by position)
+//!   that is all computed results, is counted in `summary.computed` and not
+//!   listed.
 //! - **Pictures and text boxes** hang off a paragraph or cell and compare
 //!   on its pair: equal ones pair first, in order, and the rest by
-//!   position. Pictures compare by image, text boxes by their text.
+//!   position. Pictures compare by image, text boxes by their content. Those
+//!   of a block, row, column, or cell with no counterpart are listed apart.
 //! - **Notes** pair through their references: the notes referenced from a
 //!   pair of paragraphs, table cells, or text boxes pair in reference
-//!   order, and the rest by similarity. **Headers and footers** pair by section and slot, a
-//!   section taking the previous one's when it names none; each pairing of
-//!   two parts is compared once. A section only one file has compares with
-//!   the other file's last. **Sections** pair by index and compare their
-//!   page setup.
+//!   order (one file's, whichever is the base), and the rest by similarity.
+//!   **Headers and footers** pair by section and slot, a section taking the
+//!   previous one's when it names none; each pairing of two parts is
+//!   compared once. A section only one file has compares with the other
+//!   file's last, but for a first-page part when the section shows none.
+//!   **Sections** pair by index and compare their page setup.
 //!
 //! Every pairing runs in a fixed orientation (by a content hash of the two
 //! sides) and is turned round when that is not the order given, so swapping
@@ -588,12 +593,16 @@ fn hash(text: &str) -> u64 {
     fnv(&[text.as_bytes()])
 }
 
-/// A paragraph's words, its pictures, and its text boxes' words.
+/// A paragraph's words as compared (computed results as their
+/// instructions, so a recomputed page number does not part a pair), its
+/// note references by kind (their ids are numbering, not content), its
+/// pictures, and its text boxes' words.
 fn paragraph_tokens(p: &Paragraph) -> Vec<u64> {
-    let mut tokens: Vec<u64> = words(&p.text).map(|w| fnv(&[b"p", w.as_bytes()])).collect();
+    let mut tokens: Vec<u64> = words(&p.content()).map(|w| fnv(&[b"p", w.as_bytes()])).collect();
+    tokens.extend(p.notes.iter().map(|r| fnv(&[b"n", &[u8::from(r.kind == NoteKind::Endnote)]])));
     tokens.extend(p.pictures.iter().map(|i| fnv(&[b"i", i.id().as_bytes()])));
     for paragraph in p.text_boxes.iter().flat_map(|t| all_paragraphs(&t.blocks)) {
-        tokens.extend(words(&paragraph.text).map(|w| fnv(&[b"x", w.as_bytes()])));
+        tokens.extend(words(&paragraph.content()).map(|w| fnv(&[b"x", w.as_bytes()])));
     }
     tokens
 }
@@ -775,13 +784,54 @@ fn lone<'d>(blk: &SideBlock<'d>, base: bool, out: &mut Vec<Change>, work: &mut W
         other: other_place,
         marks: None,
     });
-    if let Block::Paragraph(p) = blk.block {
-        let (objects, none) = (Objects::of_paragraph(p), Objects::default());
-        let spot = Spot { place: blk.place(), heading };
-        if base {
-            compare_objects((&objects, &spot), (&none, &spot), &id, out, work);
-        } else {
-            compare_objects((&none, &spot), (&objects, &spot), &id, out, work);
+    match blk.block {
+        Block::Paragraph(p) => {
+            let (objects, none) = (Objects::of_paragraph(p), Objects::default());
+            let spot = Spot { place: blk.place(), heading };
+            if base {
+                compare_objects((&objects, &spot), (&none, &spot), &id, out, work);
+            } else {
+                compare_objects((&none, &spot), (&objects, &spot), &id, out, work);
+            }
+        }
+        Block::Table(t) => {
+            let cells = layout(t, |c: &Cell| c);
+            lone_cells((blk.index, &cells), &HashSet::new(), base, &id, &heading, out, work);
+        }
+    }
+}
+
+/// Compares the pictures and text boxes of a table's real cells against
+/// nothing, but for those in `skip` (by row and grid column): the cells of
+/// a table, row, or column only one side has, or with no cell opposite.
+/// `base` says which side the table is on; `prefix` is its pair's id, which
+/// the changes' ids extend with `r2-c3-` (a base cell) or `r-2c-3`.
+fn lone_cells<'d>(
+    (index, cells): (usize, &[Vec<Option<&'d Cell>>]),
+    skip: &HashSet<(usize, usize)>,
+    base: bool,
+    prefix: &str,
+    heading: &[String],
+    out: &mut Vec<Change>,
+    work: &mut Work<'d>,
+) {
+    let none = Objects::default();
+    for (r, row) in cells.iter().enumerate() {
+        for c in (0..row.len()).filter(|&c| !skip.contains(&(r, c))) {
+            let Some(cell) = cell_at(cells, r, c) else { continue };
+            let objects = Objects::of_blocks(&cell.blocks);
+            if objects.pictures.is_empty() && objects.text_boxes.is_empty() {
+                continue;
+            }
+            let place = Place { table: Some(index), row: Some(r + 1), column: Some(c + 1), ..Place::default() };
+            let spot = Spot { place, heading: heading.to_vec() };
+            if base {
+                let id = format!("{prefix}r{}-c{}-", r + 1, c + 1);
+                compare_objects((&objects, &spot), (&none, &spot), &id, out, work);
+            } else {
+                let id = format!("{prefix}r-{}c-{}", r + 1, c + 1);
+                compare_objects((&none, &spot), (&objects, &spot), &id, out, work);
+            }
         }
     }
 }
@@ -852,10 +902,16 @@ fn compare_blocks<'d>(
             compare_tables((a.index, ta), (b.index, tb), &prefix, &b.heading, out, work);
         }
         // Alignment keeps paragraphs and tables apart (their tokens never
-        // meet); a positional pairing may still meet them.
+        // meet); a positional pairing may still meet them. A paragraph that
+        // is all computed results counts apart, as when it has no pair.
         _ => {
-            lone(a, true, out, work);
-            lone(b, false, out, work);
+            for (blk, base) in [(a, true), (b, false)] {
+                if blk.computed_only() {
+                    work.computed += 1;
+                } else {
+                    lone(blk, base, out, work);
+                }
+            }
         }
     }
     if moved {
@@ -905,6 +961,10 @@ fn at_grid(g: &[Vec<Option<String>>], row: usize, col: usize) -> Option<&str> {
 
 fn cell_text(c: &Cell) -> String {
     if c.merged_up { String::new() } else { c.text() }
+}
+
+fn cell_content(c: &Cell) -> String {
+    if c.merged_up { String::new() } else { c.content() }
 }
 
 /// Every column of a grid as an item, with its header (the text of its
@@ -993,10 +1053,13 @@ fn compare_tables<'d>(
     work: &mut Work<'d>,
 ) {
     let (ga, gb) = (grid(ta), grid(tb));
+    // What each cell compares: its paragraphs' content.
+    let (ka, kb) = (layout(ta, cell_content), layout(tb, cell_content));
     // The cells whose pictures and text boxes compare: not those merged
-    // into the cell above.
+    // into the cell above. Those compared with a cell opposite are seen.
     let cells = |t| layout(t, |c: &Cell| c);
     let (cells_a, cells_b) = (cells(ta), cells(tb));
+    let (mut seen_a, mut seen_b) = (HashSet::new(), HashSet::new());
     // Columns first: rows are then described by aligned columns, so a
     // column reorder does not change which row a row pairs with.
     let ((ia, headers_a), (ib, headers_b)) = (columns(&ga), columns(&gb));
@@ -1079,9 +1142,10 @@ fn compare_tables<'d>(
         reached.dedup();
         for (ca, cb) in reached.into_iter().map(|k| cols.pairs[k]) {
             let id = format!("{prefix}r{}-{}c{}-{}", ra + 1, rb + 1, ca + 1, cb + 1);
-            let (x, y) = (at_grid(&ga, ra, ca), at_grid(&gb, rb, cb));
-            if x != y {
-                let (x, y) = (x.unwrap_or_default(), y.unwrap_or_default());
+            // Compared by content (computed results as their
+            // instructions), shown by text.
+            if at_grid(&ka, ra, ca) != at_grid(&kb, rb, cb) {
+                let (x, y) = (at_grid(&ga, ra, ca).unwrap_or_default(), at_grid(&gb, rb, cb).unwrap_or_default());
                 out.push(change(
                     id.clone(),
                     Status::Changed,
@@ -1090,8 +1154,12 @@ fn compare_tables<'d>(
                     None,
                 ));
                 work.to_mark.push(out.len() - 1);
+            } else if at_grid(&ga, ra, ca) != at_grid(&gb, rb, cb) {
+                work.computed += 1;
             }
             if let (Some(x), Some(y)) = (cell_at(&cells_a, ra, ca), cell_at(&cells_b, rb, cb)) {
+                seen_a.insert((ra, ca));
+                seen_b.insert((rb, cb));
                 work.references.push((note_refs(&x.blocks), note_refs(&y.blocks)));
                 let spot =
                     |table, r, c| Spot { place: at(table, Some(r), Some(c), String::new()), heading: owned(heading) };
@@ -1118,6 +1186,10 @@ fn compare_tables<'d>(
             None,
         ));
     }
+    // Pictures and text boxes in cells with none opposite: in rows or
+    // columns only one side has, or facing an empty grid position.
+    lone_cells((ta_index, &cells_a), &seen_a, true, prefix, &owned(heading), out, work);
+    lone_cells((tb_index, &cells_b), &seen_b, false, prefix, &owned(heading), out, work);
 }
 
 /// The cell at a grid position, if one starts there and is not merged
@@ -1233,16 +1305,20 @@ fn compare_objects<'d>(
 ) {
     let pictures = |o: &Objects<'_>| o.pictures.iter().map(|&i| i.clone()).collect::<Vec<Image>>();
     compare_pictures(&pictures(a), &pictures(b), (at_a, at_b), prefix, out);
-    // A text box's key is everything compared in it.
+    // A text box's key is everything compared in it: its content (computed
+    // results as their instructions, so boxes reordered and recomputed
+    // still pair, and count as computed) and its pictures.
     let texts =
         |o: &Objects<'_>| -> Vec<Rc<UnitText>> { o.text_boxes.iter().map(|t| Rc::new(unit_text(&t.blocks))).collect() };
     let (ta, tb) = (texts(a), texts(b));
-    let key = |t: &Rc<UnitText>| -> (String, String, Vec<String>) {
+    let key = |t: &Rc<UnitText>| -> (String, Vec<String>) {
         let ids: Vec<String> = t.pictures.iter().map(Image::id).collect();
-        (t.text.clone(), t.content.clone(), ids)
+        (t.content.clone(), ids)
     };
     let (ka, kb): (Vec<_>, Vec<_>) = (ta.iter().map(key).collect(), tb.iter().map(key).collect());
     let (equal, rest_a, rest_b) = pair_by_key(&ka, &kb);
+    // Equal content: any difference in their text is computed.
+    work.computed += equal.iter().filter(|&&(x, y)| ta[x].text != tb[y].text).count();
     let (pairs, only_a, only_b) = by_position(&rest_a, &rest_b);
     let unit = |texts: &[Rc<UnitText>], at: &Spot, k: usize| text_box_unit(Rc::clone(&texts[k]), at, k);
     let mut paired: Vec<(usize, usize)> = equal.into_iter().chain(pairs.iter().copied()).collect();
@@ -1330,16 +1406,20 @@ struct UnitText {
 }
 
 impl UnitText {
-    /// Shows nothing, as no unit does.
+    /// Shows nothing and holds no computed field, as no unit does.
     fn is_blank(&self) -> bool {
-        self.text.is_empty() && self.pictures.is_empty()
+        self.text.is_empty() && self.content.is_empty() && self.pictures.is_empty()
     }
 }
 
+/// The text of the paragraphs with text, and the content of those and of
+/// the paragraphs whose computed fields have an empty saved result (so a
+/// footer of an empty PAGE differs from one of an empty NUMPAGES).
 fn unit_text(blocks: &[Block]) -> UnitText {
     let paragraphs: Vec<&Paragraph> =
-        all_paragraphs(blocks).into_iter().filter(|p| !p.text.trim().is_empty()).collect();
-    let text = paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+        all_paragraphs(blocks).into_iter().filter(|p| !p.text.trim().is_empty() || p.has_computed_field()).collect();
+    let text =
+        paragraphs.iter().filter(|p| !p.text.trim().is_empty()).map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
     let content = paragraphs.iter().map(|p| p.content()).collect::<Vec<_>>().join("\n");
     let pictures = all_paragraphs(blocks).into_iter().flat_map(|p| p.pictures.iter().cloned()).collect();
     UnitText { text, content, pictures }
@@ -1402,7 +1482,21 @@ fn compare_notes(
     out: &mut Vec<Change>,
     work: &mut Work<'_>,
 ) {
-    let references = std::mem::take(&mut work.references);
+    let mut references = std::mem::take(&mut work.references);
+    // Two pairs may name the same note on one side and different notes on
+    // the other; the first pair taken wins. They are taken in the order of
+    // one file's references, the same file whichever is the base, so
+    // swapping the files mirrors the result.
+    let order = |d: &Document| -> HashMap<*const NoteRef, usize> {
+        let refs = all_paragraphs(&d.body).into_iter().flat_map(|p| &p.notes);
+        refs.enumerate().map(|(k, r)| (std::ptr::from_ref(r), k)).collect()
+    };
+    let (by_a, (order_a, order_b)) = (notes_hash(base) <= notes_hash(other), (order(base), order(other)));
+    references.retain(|(x, y)| !x.is_empty() && !y.is_empty());
+    references.sort_by_key(|(x, y)| {
+        let (refs, order) = if by_a { (x, &order_a) } else { (y, &order_b) };
+        order.get(&std::ptr::from_ref(refs[0])).copied()
+    });
     for kind in [NoteKind::Footnote, NoteKind::Endnote] {
         let (na, nb) = (notes_of(base, kind), notes_of(other, kind));
         if na.is_empty() && nb.is_empty() {
@@ -1464,6 +1558,20 @@ fn compare_notes(
             one(None, Some(y), out, work);
         }
     }
+}
+
+/// A hash of a file's notes and the references to them in the body, to
+/// choose an orientation by.
+fn notes_hash(d: &Document) -> u64 {
+    let mut parts: Vec<String> = Vec::new();
+    for note in d.footnotes.iter().chain(&d.endnotes) {
+        parts.push(unit_text(&note.blocks).content);
+    }
+    for r in all_paragraphs(&d.body).into_iter().flat_map(|p| &p.notes) {
+        parts.push(format!("{:?}:{}", r.kind, r.id));
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(String::as_bytes).collect();
+    fnv(&refs)
 }
 
 fn unit_texts(notes: &[Note]) -> Vec<Rc<UnitText>> {
@@ -1560,7 +1668,18 @@ fn compare_headers(base: &Document, other: &Document, out: &mut Vec<Change>, wor
             // A section only one file has compares with the other's last.
             let (ka, kb) = (k.min(na - 1), k.min(nb - 1));
             for (s, slot) in HeaderType::ALL.into_iter().enumerate() {
-                let (ea, eb) = (sa[ka][s], sb[kb][s]);
+                let (mut ea, mut eb) = (sa[ka][s], sb[kb][s]);
+                // A first-page part is shown only in a section that asks
+                // for one: the last section's is no stand-in for a section
+                // after it that shows none.
+                if slot == HeaderType::First {
+                    if k >= na && eb.is_none() {
+                        ea = None;
+                    }
+                    if k >= nb && ea.is_none() {
+                        eb = None;
+                    }
+                }
                 if (ea.is_none() && eb.is_none()) || !seen.insert((ea, eb)) {
                     continue;
                 }

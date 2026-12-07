@@ -65,6 +65,7 @@ fn each_variant_gives_exactly_its_change_both_ways() {
             "header:s1.first:s1.first:header",
             Kind::Header,
         ),
+        ("footer", |c| c.footer = "Sheet ".into(), "footer:s1.default:s1.default:footer", Kind::Footer),
         ("text box", |c| c.text_box = "Courier route: south gate".into(), "body:p4:p4:x1-1", Kind::Textbox),
         ("picture", |c| c.picture = [40, 40, 200], "body:p3:p3:i1-1", Kind::Picture),
         ("merge field", |c| c.merged = "Quill Bindery".into(), "body:p7:p7:text", Kind::Text),
@@ -317,4 +318,220 @@ fn many_sections_inheriting_one_header_compare_in_linear_time() {
     let c = compare(&doc, &doc, &CompareOptions::default());
     assert!(c.changes.is_empty());
     assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+fn run_position(a: &RawDocument, b: &RawDocument) -> Comparison {
+    let options = CompareOptions { align: docdif::docx::diff::AlignMode::Position, ..CompareOptions::default() };
+    compare(&read(a), &read(b), &options)
+}
+
+/// A paragraph holding `text` and then a complex field.
+fn with_field(text: &str, code: &str, result: &str) -> String {
+    format!("<w:p>{}{}</w:p>", run(text), field_runs(code, result))
+}
+
+#[test]
+fn a_paragraph_holding_only_a_note_reference_pairs_and_pairs_its_note() {
+    // The notes are rewritten whole and renumbered: only the reference in
+    // the paragraph with no text can pair them.
+    let a = noted(&[("", "1")], &[("1", "Alpha note about binding.")]);
+    let b = noted(&[("", "4")], &[("4", "Gamma entirely rewritten.")]);
+    assert_eq!(ids(&run_both(&a, &b)), one("note:f1:f1:note", Kind::Note));
+    assert_eq!(ids(&run_both(&b, &a)), one("note:f1:f1:note", Kind::Note));
+    // A note reference is more than computed text.
+    let p = docdif::docx::model::Paragraph {
+        text: "3".to_owned(),
+        computed: std::iter::once(0..1).collect(),
+        notes: vec![docdif::docx::model::NoteRef { kind: docdif::docx::model::NoteKind::Footnote, id: "1".to_owned() }],
+        ..Default::default()
+    };
+    assert!(!p.is_blank() && !p.is_computed_only());
+}
+
+#[test]
+fn paragraphs_differing_only_in_a_recomputed_result_pair() {
+    let doc =
+        |page: &str| with_headings(&format!("{}{}", paragraph("Alpha clause text."), with_field("", "PAGE", page)));
+    let (c, back) = (run_both(&doc("1"), &doc("2")), run_both(&doc("2"), &doc("1")));
+    assert!(c.changes.is_empty(), "{:?}", ids(&c));
+    assert!(back.changes.is_empty(), "{:?}", ids(&back));
+    assert_eq!((c.summary.computed, back.summary.computed), (1, 1));
+}
+
+#[test]
+fn a_computed_field_with_an_empty_result_is_compared_by_its_instruction() {
+    // In a paragraph alone, and in a footer alone.
+    let body = |code: &str| with_headings(&format!("{}{}", paragraph("Body."), with_field("", code, "")));
+    let c = run_position(&body("PAGE"), &body("NUMPAGES"));
+    assert_eq!(ids(&c), one("body:p2:p2:text", Kind::Text));
+    assert!(!run_both(&body("PAGE"), &body("NUMPAGES")).changes.is_empty());
+    assert!(run_both(&body("PAGE"), &body("PAGE")).changes.is_empty());
+    let footer = |code: &str| with_headings(&paragraph("Body.")).footer(Slot::Default, &with_field("", code, ""));
+    assert_eq!(
+        ids(&run_both(&footer("PAGE"), &footer("NUMPAGES"))),
+        one("footer:s1.default:s1.default:footer", Kind::Footer)
+    );
+    assert!(run_both(&footer("PAGE"), &footer("PAGE")).changes.is_empty());
+}
+
+/// A table whose second cell in `row` holds a picture of the image
+/// `rIdImg1`.
+fn table_with_picture(rows: &[&[&str]], row: &str) -> String {
+    table(rows).replace(&format!(">{row}</w:t></w:r>"), &format!(">{row}</w:t></w:r>{}", picture_run("rIdImg1")))
+}
+
+#[test]
+fn pictures_in_a_new_table_or_a_new_row_are_listed() {
+    let image = |d: RawDocument| d.image("document.xml", "rIdImg1", "image1.png", &png([1, 2, 3]));
+    let a = image(with_headings(&paragraph("Body.")));
+    let b =
+        image(with_headings(&format!("{}{}", paragraph("Body."), table_with_picture(&[&["Item", "Photo"]], "Photo"))));
+    let c = run_both(&a, &b);
+    assert_eq!(
+        ids(&c),
+        [
+            ("body:-:t1:table".to_owned(), Kind::Table, Status::OnlyOther),
+            ("body:-:t1:r-1c-2i-1".to_owned(), Kind::Picture, Status::OnlyOther),
+        ]
+    );
+    let picture = c.changes[1].other.as_ref().unwrap();
+    assert_eq!((picture.table, picture.row, picture.column, picture.picture), (Some(1), Some(1), Some(2), Some(1)));
+    assert_eq!(
+        ids(&run_both(&b, &a)),
+        [
+            ("body:t1:-:table".to_owned(), Kind::Table, Status::OnlyBase),
+            ("body:t1:-:r1-c2-i1-".to_owned(), Kind::Picture, Status::OnlyBase),
+        ]
+    );
+
+    // A row added to a table both files have.
+    let fees: &[&[&str]] = &[&["Item", "Fee"], &["Rebinding", "120"]];
+    let a = image(with_headings(&table(fees)));
+    let b = image(with_headings(&table_with_picture(&[fees[0], fees[1], &["Cleaning", "Photo"]], "Photo")));
+    let c = run_both(&a, &b);
+    assert_eq!(
+        ids(&c),
+        [
+            ("body:t1:t1:r-3".to_owned(), Kind::Table, Status::OnlyOther),
+            ("body:t1:t1:r-3c-2i-1".to_owned(), Kind::Picture, Status::OnlyOther),
+        ]
+    );
+    assert_eq!(
+        ids(&run_both(&b, &a)),
+        [
+            ("body:t1:t1:r3-".to_owned(), Kind::Table, Status::OnlyBase),
+            ("body:t1:t1:r3-c2-i1-".to_owned(), Kind::Picture, Status::OnlyBase),
+        ]
+    );
+}
+
+#[test]
+fn a_computed_paragraph_meeting_a_table_by_position_is_counted_not_listed() {
+    let toc = concat!(
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Scope	1</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>Fees	2</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+    );
+    let first = toc.split("</w:p>").next().unwrap();
+    let a = with_headings(toc);
+    let b = with_headings(&format!(
+        r#"{first}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{}"#,
+        table(&[&["Item", "Fee"]])
+    ));
+    let c = run_position(&a, &b);
+    assert_eq!(ids(&c), [("body:-:t1:table".to_owned(), Kind::Table, Status::OnlyOther)]);
+    assert_eq!(c.summary.computed, 1);
+    let back = run_position(&b, &a);
+    assert_eq!(ids(&back), [("body:t1:-:table".to_owned(), Kind::Table, Status::OnlyBase)]);
+    assert_eq!(back.summary.computed, 1);
+}
+
+#[test]
+fn table_cells_compare_by_field_instruction() {
+    let doc = |code: &str, page: &str| {
+        let cell = with_field("Page ", code, page);
+        with_headings(&table(&[&["Item", "PAGECELL"]]).replace(&paragraph("PAGECELL"), &cell))
+    };
+    let c = run_both(&doc("PAGE", "1"), &doc("PAGE", "2"));
+    assert!(c.changes.is_empty(), "{:?}", ids(&c));
+    assert_eq!(c.summary.computed, 1);
+    let c = run_both(&doc("PAGE", "1"), &doc("NUMPAGES", "1"));
+    assert_eq!(ids(&c), one("body:t1:t1:r1-1c2-2", Kind::Table));
+    assert_eq!(c.changes[0].base.as_ref().unwrap().text, "Page 1");
+}
+
+#[test]
+fn text_boxes_reordered_and_recomputed_pair_by_content() {
+    let boxed = |text: &str, page: &str| {
+        text_box_run("BOXED").replace(&run("BOXED"), &format!("{}{}", run(text), field_runs("PAGE", page)))
+    };
+    let doc = |boxes: [(&str, &str); 2]| {
+        let runs: String = boxes.iter().map(|(text, page)| boxed(text, page)).collect();
+        with_headings(&format!("<w:p>{}{runs}</w:p>", run("Route below.")))
+    };
+    let a = doc([("North gate, page ", "1"), ("South gate, page ", "3")]);
+    let b = doc([("South gate, page ", "4"), ("North gate, page ", "2")]);
+    for c in [run_both(&a, &b), run_both(&b, &a)] {
+        assert!(c.changes.is_empty(), "{:?}", ids(&c));
+        assert_eq!(c.summary.computed, 2);
+    }
+}
+
+#[test]
+fn a_note_shared_by_two_paragraphs_pairs_the_same_way_both_ways() {
+    // Both base paragraphs reference one note; the other file has them in
+    // the other order, each with a note of its own.
+    let a = noted(
+        &[("First clause about fees.", "1"), ("Second clause about terms.", "1")],
+        &[("1", "Alpha note about binding.")],
+    );
+    let b = noted(
+        &[("Second clause about terms.", "5"), ("First clause about fees.", "6")],
+        &[("5", "Gamma entirely rewritten."), ("6", "Delta replaced wholesale.")],
+    );
+    let (forward, back) = (run_both(&a, &b), run_both(&b, &a));
+    let notes = |c: &Comparison| -> Vec<String> {
+        c.changes.iter().filter(|c| c.kind == Kind::Note).map(|c| c.id.clone()).collect()
+    };
+    let mirror = |ids: Vec<String>| -> Vec<String> {
+        let mut out: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                let parts: Vec<&str> = id.splitn(4, ':').collect();
+                format!("{}:{}:{}:{}", parts[0], parts[2], parts[1], parts[3])
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let mut got = notes(&forward);
+    got.sort();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(mirror(notes(&back)), got);
+}
+
+#[test]
+fn a_section_only_one_file_has_shows_no_first_page_header_without_asking() {
+    let refs = r#"<w:headerReference w:type="default" r:id="rIdA"/><w:headerReference w:type="first" r:id="rIdB"/>"#;
+    let headers = |d: RawDocument| {
+        d.header_part("rIdA", &paragraph("Shared header")).header_part("rIdB", &paragraph("Cover header"))
+    };
+    let one_section = headers(
+        with_headings(&format!("{}{}", paragraph("One."), paragraph("Two.")))
+            .section(&format!("{refs}{DEFAULT_PAGE}<w:titlePg/>")),
+    );
+    // The same first section, then one that shows no first-page header.
+    let first =
+        format!(r"<w:p><w:pPr><w:sectPr>{refs}{DEFAULT_PAGE}<w:titlePg/></w:sectPr></w:pPr>{}</w:p>", run("One."));
+    let two_sections = headers(with_headings(&format!("{first}{}", paragraph("Two."))));
+    let c = run_both(&one_section, &two_sections);
+    assert_eq!(ids(&c), [("section:-:s2:section".to_owned(), Kind::Section, Status::OnlyOther)]);
+    let back = run_both(&two_sections, &one_section);
+    assert_eq!(ids(&back), [("section:s2:-:section".to_owned(), Kind::Section, Status::OnlyBase)]);
+    // One that asks for a first page shows the same header: no change.
+    let asking = headers(
+        with_headings(&format!("{first}{}", paragraph("Two."))).section(&format!("{DEFAULT_PAGE}<w:titlePg/>")),
+    );
+    let c = run_both(&one_section, &asking);
+    assert!(c.changes.iter().all(|c| c.kind == Kind::Section), "{:?}", ids(&c));
 }

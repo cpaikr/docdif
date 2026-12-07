@@ -53,8 +53,10 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     then cells;
     changed text carries word marks. A pair whose content is equal but
     whose text differs (only computed results changed) counts under
-    `summary.computed` and is not listed. Pictures and text boxes compare
-    on paired paragraphs and cells; notes pair through references in
+    `summary.computed` and is not listed (cells, text boxes, notes,
+    headers, and footers too). Pictures and text boxes compare on paired
+    paragraphs and cells, and are listed with a block, row, column, or
+    cell only one file has; notes pair through references in
     paired paragraphs, cells, and text boxes, then by content; headers and footers by section
     and type in use; sections by index. Ids are built from locations
     (`body:p3:p3:i1-1`, `note:f1:f1:note`,

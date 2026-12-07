@@ -124,7 +124,8 @@ both inserted and deleted), which the reader drops when none of its text
 is left and otherwise keeps. A section break (`w:sectPr`) on a paragraph
 mark removed in the view, or in a block-level container dropped in it,
 is dropped with it, so the section runs on with the next one's
-properties, as when a section break is deleted in Word. Fields: a
+properties, as when a section break is deleted in Word; a field begun in
+such a container is not in the view, though its markers still count. Fields: a
 `w:fldChar` end in content dropped in the view still ends its field; a
 field nested in another's instruction (`{ = { NUMPAGES } - 1 }`) is part
 of that instruction and makes it computed when it is computed itself; a
