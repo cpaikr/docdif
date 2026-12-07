@@ -167,8 +167,10 @@ pub struct Revision {
     /// The inserted, deleted, or moved text; empty for marks, rows, and
     /// formatting.
     pub text: String,
-    /// Where it is: the body paragraph (1-based, every paragraph as
-    /// written, all changes shown) or the table, row, and column.
+    /// Where it is, counted as written with all changes shown (1-based):
+    /// the body paragraph; the table, row, and column; the table as a whole
+    /// (its properties and grid); or the section (the body's final section
+    /// properties). A change around whole blocks is at the first of them.
     #[serde(flatten)]
     pub at: Location,
 }
@@ -186,6 +188,10 @@ pub enum Location {
         #[serde(skip_serializing_if = "Option::is_none")]
         column: Option<usize>,
     },
+    #[serde(rename_all = "camelCase")]
+    WholeTable { table: usize },
+    #[serde(rename_all = "camelCase")]
+    Section { section: usize },
 }
 
 /// A warning about the document, for the envelope.

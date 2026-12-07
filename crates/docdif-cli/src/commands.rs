@@ -42,6 +42,11 @@ const fn kind_of(kind: Kind) -> diff::Kind {
 }
 
 fn read(path: &Path, v: View) -> Result<(Document, Vec<Warning>), Failure> {
+    read_as(path, v, &file_label(path))
+}
+
+/// Reads `path`, naming it `label` in its warnings.
+fn read_as(path: &Path, v: View, label: &str) -> Result<(Document, Vec<Warning>), Failure> {
     // A format docdif will read later is unsupported, not a broken archive.
     let format = docdif::format::detect(path)?;
     if matches!(format, FileFormat::Pdf | FileFormat::Hwpx) {
@@ -52,7 +57,7 @@ fn read(path: &Path, v: View) -> Result<(Document, Vec<Warning>), Failure> {
         .into());
     }
     let doc = docdif::docx::read_path(path, v)?;
-    let warnings = doc.warnings(&file_label(path)).into_iter().map(Warning::from).collect();
+    let warnings = doc.warnings(label).into_iter().map(Warning::from).collect();
     Ok((doc, warnings))
 }
 
@@ -139,8 +144,15 @@ pub fn run(command: Command) -> Result<Output, Failure> {
             }
             check_formats(&base, &other)?;
             let (va, vb) = (view(base_revisions.unwrap_or(revisions)), view(other_revisions.unwrap_or(revisions)));
-            let (a, wa) = read(&base, va)?;
-            let (b, wb) = read(&other, vb)?;
+            // Two inputs of one file name (versions in two folders, or one
+            // file in two views) need their side named for their warnings
+            // to be told apart.
+            let (la, lb) = (file_label(&base), file_label(&other));
+            let (la, lb) = if la == lb { (format!("{la} (base)"), format!("{lb} (other)")) } else { (la, lb) };
+            let side = |name: &'static str| move |w: Warning| Warning { side: Some(name), ..w };
+            let (a, wa) = read_as(&base, va, &la)?;
+            let (b, wb) = read_as(&other, vb, &lb)?;
+            let (wa, wb) = (wa.into_iter().map(side("base")), wb.into_iter().map(side("other")));
             let options = CompareOptions {
                 kinds: kind.into_iter().map(kind_of).collect(),
                 limit,
@@ -158,6 +170,7 @@ pub fn run(command: Command) -> Result<Output, Failure> {
                     message: "paragraphs, tables, or rows were too many to pair fully and were paired near their \
                               positions; the best pairing may have been missed"
                         .to_owned(),
+                    side: None,
                 });
             }
             let side = |path: &Path, d: &Document| {
@@ -186,8 +199,7 @@ pub fn run(command: Command) -> Result<Output, Failure> {
                     text
                 }
             };
-            std::fs::write(&path, text)
-                .map_err(|e| Error::new(ErrorCode::IoError, format!("writing {}: {e}", path.display())))?;
+            write_output(&path, &text, force)?;
             let summary = json!({
                 "output": path.display().to_string(),
                 "summary": result["summary"],
@@ -229,9 +241,51 @@ fn check_output(path: &Path, inputs: &[&PathBuf], force: bool) -> Result<(), Fai
             .into());
     }
     if path.exists() && !force {
-        return Err(Error::new(ErrorCode::OutputExists, format!("{} already exists", path.display()))
-            .with_hint("pass --force to replace it")
-            .into());
+        return Err(already_exists(path));
     }
     Ok(())
+}
+
+fn already_exists(path: &Path) -> Failure {
+    Error::new(ErrorCode::OutputExists, format!("{} already exists", path.display()))
+        .with_hint("pass --force to replace it")
+        .into()
+}
+
+/// Writes the output file. Without `--force` the file is created only if
+/// it is still absent when written: `check_output` ran before the
+/// comparison, and another process may have made the file since.
+fn write_output(path: &Path, text: &str, force: bool) -> Result<(), Failure> {
+    use std::io::Write as _;
+    let io =
+        |e: std::io::Error| Failure::from(Error::new(ErrorCode::IoError, format!("writing {}: {e}", path.display())));
+    if force {
+        return std::fs::write(path, text).map_err(io);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { already_exists(path) } else { io(e) })?;
+    file.write_all(text.as_bytes()).map_err(io)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_output_made_after_the_check_is_not_replaced_without_force() {
+        let dir = std::env::temp_dir().join(format!("docdif-write-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result.json");
+        let _ = std::fs::remove_file(&path);
+        // Another process creates the file between the check and the write.
+        super::check_output(&path, &[], false).unwrap();
+        std::fs::write(&path, "theirs").unwrap();
+        let failure = super::write_output(&path, "ours", false).unwrap_err();
+        assert_eq!(failure.code, "output_exists");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+        super::write_output(&path, "ours", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

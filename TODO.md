@@ -16,14 +16,8 @@ holds what is left. Remove an item when it lands.
   (제2조 to 제3조) pairs, but is reported as a whole-text change without
   marks. Decide whether label-only edits are reported apart.
 - **Boilerplate pairing:** a block with a near twin on its own side pairs
-  only in order, so a repeated clause that was moved and edited shows as a
+  only in order, so a repeated clause that was moved, edited or not, shows as a
   deletion plus an insertion. Revisit if real documents show this.
-- **Warnings name a side by file name only:** comparing a file with itself
-  under different views, or two same-named files, gives warnings that
-  cannot be told apart. Add the side.
-- **Rows after an inserted column:** a row's tokens carry their column
-  position, so rows whose first-column labels repeat may pair worse after
-  an inserted column. Untested.
 - **python-docx locally:** `check.py` skips reader parity with a note when
   python-docx is missing; CI installs it, so CI always runs parity.
 - **Private corpus:** `check.py` runs a counts-only smoke (inspect,

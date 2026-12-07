@@ -7,8 +7,11 @@
 //!   sides then pair by similarity wherever they sit, so a paragraph moved
 //!   and edited is one paragraph. A pair outside the longest in-order run
 //!   moved.
-//! - **Tables** that pair align their rows the same way and their columns
-//!   by header and content; cells then compare by text.
+//! - **Tables** that pair align their columns by header and content, then
+//!   their rows the same way as blocks, each row described by its cells in
+//!   aligned columns, so reordered columns are one moved column and leave
+//!   the rows' pairing alone; cells then compare by text. A blank table,
+//!   row, or column pairs with a blank one.
 //! - **Text** compares exactly; a changed paragraph or cell carries both
 //!   texts and the changed words ([`crate::textdiff`]).
 //!
@@ -16,7 +19,8 @@
 //! sides) and is turned round when that is not the order given, so swapping
 //! the files mirrors the result. Ties break by index, never by hash order.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -194,6 +198,8 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
     };
 
     let mut changes = Vec::new();
+    // The block pair, by index into `pairs`, each change was found in.
+    let mut owner: Vec<usize> = Vec::new();
     let mut pairs = Vec::new();
     let mut summary = Summary::default();
     let (mut used_a, mut used_b) = (HashSet::new(), HashSet::new());
@@ -203,6 +209,7 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
         let moved = matched.moved.contains(&(i, j));
         let before = changes.len();
         compare_blocks(&a.blocks[i], &b.blocks[j], moved, &mut changes, &mut work);
+        owner.resize(changes.len(), pairs.len());
         let status = if moved {
             Status::Moved
         } else if changes.len() > before {
@@ -214,10 +221,12 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
     }
     for i in (0..a.blocks.len()).filter(|i| !used_a.contains(i)) {
         changes.push(lone(&a.blocks[i], true));
+        owner.push(pairs.len());
         pairs.push((Some(i), None, Status::OnlyBase));
     }
     for j in (0..b.blocks.len()).filter(|j| !used_b.contains(j)) {
         changes.push(lone(&b.blocks[j], false));
+        owner.push(pairs.len());
         pairs.push((None, Some(j), Status::OnlyOther));
     }
     mark(&mut changes, &mut work.to_mark, Marker::new());
@@ -225,11 +234,23 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
     // the nearest block before them that kept its place. A moved block's
     // new place says nothing about where its old neighbours were.
     let kept: Vec<(usize, usize)> = matched.pairs.iter().filter(|p| !matched.moved.contains(p)).copied().collect();
-    pairs.sort_by_key(|(i, j, _)| (j.map_or_else(|| anchor_after(&kept, i.unwrap_or(0)), |j| j * 2 + 1), *i));
-    let order: HashMap<String, usize> =
-        pairs.iter().enumerate().map(|(k, (i, j, _))| (block_prefix(&a, &b, *i, *j), k)).collect();
-    // Stable: changes within one block pair keep the order they were found in.
-    changes.sort_by_key(|c| order.get(id_prefix(&c.id)).copied().unwrap_or(usize::MAX));
+    let anchor = anchors_after(&kept);
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    order.sort_by_key(|&k| {
+        let (i, j, _) = pairs[k];
+        (j.map_or_else(|| anchor(i.unwrap_or(0)), |j| j * 2 + 1), i)
+    });
+    let mut rank = vec![0; pairs.len()];
+    for (r, &k) in order.iter().enumerate() {
+        rank[k] = r;
+    }
+    let pairs: Vec<(Option<usize>, Option<usize>, Status)> = order.iter().map(|&k| pairs[k]).collect();
+    // Every change sorts with the block pair it was found in, a pair of a
+    // paragraph and a table included. Stable: changes within one block
+    // pair keep the order they were found in.
+    let mut owned: Vec<(usize, Change)> = owner.into_iter().map(|k| rank[k]).zip(changes).collect();
+    owned.sort_by_key(|(r, _)| *r);
+    let changes: Vec<Change> = owned.into_iter().map(|(_, c)| c).collect();
 
     for (_, _, status) in &pairs {
         summary.blocks.add(*status);
@@ -261,22 +282,24 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
     Comparison { summary, listed: listed.len(), changes: listed, omitted, blocks, fell_back: work.fell_back }
 }
 
-/// Sort position for a base-only block: just after the other-file block
-/// paired with the nearest base block before it among `pairs`.
-fn anchor_after(pairs: &[(usize, usize)], i: usize) -> usize {
-    pairs.iter().filter(|(pi, _)| *pi < i).map(|(_, pj)| pj * 2 + 2).max().unwrap_or(0)
-}
-
-/// The id prefix of a block pair's changes: `body:<base>:<other>`.
-fn block_prefix(a: &Side<'_>, b: &Side<'_>, i: Option<usize>, j: Option<usize>) -> String {
-    let left = i.map_or_else(|| "-".to_owned(), |i| a.blocks[i].tag());
-    let right = j.map_or_else(|| "-".to_owned(), |j| b.blocks[j].tag());
-    format!("body:{left}:{right}")
-}
-
-/// A change id up to its third colon: the block pair it belongs to.
-fn id_prefix(id: &str) -> &str {
-    id.match_indices(':').nth(2).map_or(id, |(at, _)| &id[..at])
+/// Sort positions for base-only blocks: base index `i` goes just after
+/// the other-file block paired with the nearest base block before it
+/// among `pairs` (sorted by base index), or first when there is none.
+/// One binary search per block, so many deletions after many kept blocks
+/// cost no rescan.
+fn anchors_after(pairs: &[(usize, usize)]) -> impl Fn(usize) -> usize + '_ {
+    // The furthest other-file position among the pairs up to each one.
+    let furthest: Vec<usize> = pairs
+        .iter()
+        .scan(0, |most, &(_, j)| {
+            *most = (*most).max(j * 2 + 2);
+            Some(*most)
+        })
+        .collect();
+    move |i| match pairs.partition_point(|&(pi, _)| pi < i) {
+        0 => 0,
+        n => furthest[n - 1],
+    }
 }
 
 struct Work {
@@ -315,7 +338,9 @@ struct SideBlock<'d> {
     block: &'d Block,
     /// 1-based among the body's paragraphs or tables.
     index: usize,
-    heading: Vec<String>,
+    /// Shared by the blocks under one heading path, and its texts by every
+    /// path under that heading: owned copies are made only for changes.
+    heading: Rc<[Rc<str>]>,
 }
 
 impl SideBlock<'_> {
@@ -324,6 +349,10 @@ impl SideBlock<'_> {
             Block::Paragraph(_) => format!("p{}", self.index),
             Block::Table(_) => format!("t{}", self.index),
         }
+    }
+
+    fn heading(&self) -> Vec<String> {
+        owned(&self.heading)
     }
 
     fn reference(&self) -> BlockRef {
@@ -342,7 +371,9 @@ impl<'d> Side<'d> {
     fn new(doc: &'d Document) -> Self {
         let mut blocks = Vec::new();
         let (mut paragraphs, mut tables) = (0, 0);
-        let mut path: Vec<(u8, String)> = Vec::new();
+        let mut path: Vec<(u8, Rc<str>)> = Vec::new();
+        let shared = |path: &[(u8, Rc<str>)]| -> Rc<[Rc<str>]> { path.iter().map(|(_, t)| Rc::clone(t)).collect() };
+        let mut current = shared(&path);
         for block in &doc.body {
             match block {
                 Block::Paragraph(p) => {
@@ -350,31 +381,34 @@ impl<'d> Side<'d> {
                     let heading = p.outline.filter(|_| !p.text.trim().is_empty());
                     if let Some(level) = heading {
                         path.retain(|(l, _)| *l < level);
+                        current = shared(&path);
                     }
                     if !p.text.trim().is_empty() {
-                        blocks.push(SideBlock {
-                            block,
-                            index: paragraphs,
-                            heading: path.iter().map(|(_, t)| t.clone()).collect(),
-                        });
+                        blocks.push(SideBlock { block, index: paragraphs, heading: Rc::clone(&current) });
                     }
                     if let Some(level) = heading {
-                        path.push((level, p.text.trim().to_owned()));
+                        path.push((level, Rc::from(p.text.trim())));
+                        current = shared(&path);
                     }
                 }
                 Block::Table(_) => {
                     tables += 1;
-                    blocks.push(SideBlock {
-                        block,
-                        index: tables,
-                        heading: path.iter().map(|(_, t)| t.clone()).collect(),
-                    });
+                    blocks.push(SideBlock { block, index: tables, heading: Rc::clone(&current) });
                 }
             }
         }
         Self { blocks }
     }
 }
+
+fn owned(heading: &[Rc<str>]) -> Vec<String> {
+    heading.iter().map(ToString::to_string).collect()
+}
+
+/// The label of an item with no text (a blank table, row, or column), so
+/// blank ones pair with each other. A normalized label never holds
+/// whitespace, so this one meets no other.
+const BLANK: &str = " blank";
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split_whitespace().map(str::to_lowercase)
@@ -466,7 +500,8 @@ fn block_item(block: &Block) -> Item {
                 .flat_map(|c| words(&c.text()).map(|w| fnv(&[b"t", w.as_bytes()])).collect::<Vec<_>>())
                 .collect();
             tokens.sort_unstable();
-            Item { key: None, tokens, shape: hash("table") }
+            let key = tokens.is_empty().then(|| BLANK.to_owned());
+            Item { key, tokens, shape: hash("table") }
         }
     }
 }
@@ -500,7 +535,17 @@ fn pair(base: &[Item], other: &[Item], columns: bool, free: bool, work: &mut Wor
     let (a, b) = if flip { (other, base) } else { (base, other) };
     let alignment = align::align(a, b, Options { positional_equal_gaps: columns });
     work.fell_back |= alignment.fell_back;
-    let mut pairs: Vec<(usize, usize)> = alignment.pairs.iter().chain(&alignment.moves).copied().collect();
+    let mut moves = alignment.moves;
+    if free {
+        // An exact copy of a block with near twins moved no more than an
+        // edited one: it pairs only in order, like the rest below.
+        if moves.len().saturating_mul(a.len() + b.len()) > MAX_PAIRING_WORK {
+            work.fell_back = true;
+        } else {
+            moves.retain(|&(i, j)| !has_twin(a, i) && !has_twin(b, j));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = alignment.pairs.iter().chain(&moves).copied().collect();
     if free {
         let used_a: HashSet<usize> = pairs.iter().map(|p| p.0).collect();
         let used_b: HashSet<usize> = pairs.iter().map(|p| p.1).collect();
@@ -539,9 +584,13 @@ fn without_twins(items: &[Item], free: Vec<usize>, work: &mut Work) -> Vec<usize
         work.fell_back = true;
         return free;
     }
-    let twin =
-        |k: usize| items.iter().enumerate().any(|(x, it)| x != k && align::similarity(&items[k], it) >= MIN_SIMILARITY);
-    free.into_iter().filter(|&k| !twin(k)).collect()
+    free.into_iter().filter(|&k| !has_twin(items, k)).collect()
+}
+
+/// Whether another item on its own side is similar enough to pair with
+/// item `k`.
+fn has_twin(items: &[Item], k: usize) -> bool {
+    items.iter().enumerate().any(|(x, it)| x != k && align::similarity(&items[k], it) >= MIN_SIMILARITY)
 }
 
 /// The most item pairs an order-free pairing scores in full.
@@ -600,7 +649,7 @@ fn lone(blk: &SideBlock<'_>, base: bool) -> Change {
     } else {
         (format!("body:-:{tag}:{}", kind.as_str()), Status::OnlyOther, None, Some(doc_place(blk)))
     };
-    Change { id, kind, status, heading: blk.heading.clone(), base: base_place, other: other_place, marks: None }
+    Change { id, kind, status, heading: blk.heading(), base: base_place, other: other_place, marks: None }
 }
 
 fn compare_blocks(a: &SideBlock<'_>, b: &SideBlock<'_>, moved: bool, out: &mut Vec<Change>, work: &mut Work) {
@@ -612,7 +661,7 @@ fn compare_blocks(a: &SideBlock<'_>, b: &SideBlock<'_>, moved: bool, out: &mut V
                     id: format!("{prefix}paragraph"),
                     kind: Kind::Paragraph,
                     status: Status::Moved,
-                    heading: b.heading.clone(),
+                    heading: b.heading(),
                     base: Some(Place { paragraph: Some(a.index), text: pa.text.clone(), ..Place::default() }),
                     other: Some(Place { paragraph: Some(b.index), text: pb.text.clone(), ..Place::default() }),
                     marks: None,
@@ -623,7 +672,7 @@ fn compare_blocks(a: &SideBlock<'_>, b: &SideBlock<'_>, moved: bool, out: &mut V
                     id: format!("{prefix}text"),
                     kind: Kind::Text,
                     status: Status::Changed,
-                    heading: b.heading.clone(),
+                    heading: b.heading(),
                     base: Some(Place { paragraph: Some(a.index), text: pa.text.clone(), ..Place::default() }),
                     other: Some(Place { paragraph: Some(b.index), text: pb.text.clone(), ..Place::default() }),
                     marks: None,
@@ -637,7 +686,7 @@ fn compare_blocks(a: &SideBlock<'_>, b: &SideBlock<'_>, moved: bool, out: &mut V
                     id: format!("{prefix}table"),
                     kind: Kind::Table,
                     status: Status::Moved,
-                    heading: b.heading.clone(),
+                    heading: b.heading(),
                     base: Some(Place { table: Some(a.index), text: table_text(ta), ..Place::default() }),
                     other: Some(Place { table: Some(b.index), text: table_text(tb), ..Place::default() }),
                     marks: None,
@@ -689,47 +738,101 @@ fn cell_text(c: &Cell) -> String {
     if c.merged_up { String::new() } else { c.text() }
 }
 
-fn row_item(row: &[Option<String>]) -> Item {
-    let mut tokens: Vec<u64> = row
-        .iter()
-        .enumerate()
-        .flat_map(|(k, c)| words(c.as_deref().unwrap_or_default()).map(move |w| fnv(&[&k.to_le_bytes(), w.as_bytes()])))
+/// Every column of a grid as an item, with its header (the text of its
+/// first cell): one pass over the cells there are, so a row much wider
+/// than the rest costs nothing in the others.
+fn columns(grid: &[Vec<Option<String>>]) -> (Vec<Item>, Vec<String>) {
+    let width = grid.iter().map(Vec::len).max().unwrap_or(0);
+    let mut tokens: Vec<Vec<u64>> = vec![Vec::new(); width];
+    let mut first: Vec<Option<&str>> = vec![None; width];
+    for row in grid {
+        for (c, text) in row.iter().enumerate() {
+            if let Some(text) = text.as_deref() {
+                first[c].get_or_insert(text);
+                tokens[c].extend(words(text).map(|w| hash(&w)));
+            }
+        }
+    }
+    let items = tokens
+        .into_iter()
+        .zip(&first)
+        .map(|(mut tokens, first)| {
+            tokens.sort_unstable();
+            let key = first.map(normalize).filter(|k| !k.is_empty());
+            let key = key.or_else(|| tokens.is_empty().then(|| BLANK.to_owned()));
+            Item { key, tokens, shape: 0 }
+        })
         .collect();
-    tokens.sort_unstable();
-    let first = row.iter().flatten().find(|t| !t.trim().is_empty()).map(|t| normalize(t));
-    let shape: Vec<u8> = row.iter().map(|c| u8::from(c.is_some())).collect();
-    Item { key: first, tokens, shape: fnv(&[&shape]) }
+    (items, first.into_iter().map(|t| t.unwrap_or_default().to_owned()).collect())
 }
 
-fn column_item(grid: &[Vec<Option<String>>], col: usize) -> Item {
-    let cells: Vec<&str> = grid.iter().filter_map(|r| r.get(col).and_then(Option::as_deref)).collect();
-    let mut tokens: Vec<u64> = cells.iter().flat_map(|c| words(c).map(|w| hash(&w)).collect::<Vec<_>>()).collect();
+/// Each side's columns named by their pairing, so a row's descriptor does
+/// not change when its columns are reordered. A paired column takes the
+/// index of its column in the first of the two sides in a fixed order
+/// (the order `pair` aligns in), whichever file is the base; an unpaired
+/// one is named apart by its side. `rank` orders the columns for a row's
+/// label: paired columns in the first side's order, then the rest.
+struct ColumnNames {
+    /// `(name, rank)` by column index, for each side.
+    a: Vec<(u64, usize)>,
+    b: Vec<(u64, usize)>,
+}
+
+impl ColumnNames {
+    fn new(cols: &Matched, (width_a, width_b): (usize, usize), a_first: bool) -> Self {
+        let name = |tag: u8, n: usize| fnv(&[&[tag], &n.to_le_bytes()]);
+        let (tag_a, tag_b) = if a_first { (b'x', b'y') } else { (b'y', b'x') };
+        let mut a: Vec<(u64, usize)> = (0..width_a).map(|c| (name(tag_a, c), width_a + width_b + c)).collect();
+        let mut b: Vec<(u64, usize)> = (0..width_b).map(|c| (name(tag_b, c), width_a + width_b + c)).collect();
+        for &(ca, cb) in &cols.pairs {
+            let first = if a_first { ca } else { cb };
+            a[ca] = (name(b'p', first), first);
+            b[cb] = (name(b'p', first), first);
+        }
+        Self { a, b }
+    }
+}
+
+/// A row as an item: its words, each with its column's name; its label,
+/// the first non-blank cell by column rank; and which columns it fills.
+fn row_item(row: &[Option<String>], names: &[(u64, usize)]) -> Item {
+    let mut tokens: Vec<u64> = Vec::new();
+    let mut label: Option<(usize, &str)> = None;
+    let mut filled: Vec<u64> = Vec::new();
+    for (c, text) in row.iter().enumerate() {
+        let Some(text) = text.as_deref() else { continue };
+        let (name, rank) = names[c];
+        filled.push(name);
+        tokens.extend(words(text).map(|w| fnv(&[&name.to_le_bytes(), w.as_bytes()])));
+        if !text.trim().is_empty() && label.is_none_or(|(r, _)| rank < r) {
+            label = Some((rank, text));
+        }
+    }
     tokens.sort_unstable();
-    let key = cells.first().map(|t| normalize(t)).filter(|k| !k.is_empty());
-    Item { key, tokens, shape: 0 }
+    filled.sort_unstable();
+    let key = label.map_or_else(|| BLANK.to_owned(), |(_, t)| normalize(t));
+    let shape: Vec<u8> = filled.iter().flat_map(|n| n.to_le_bytes()).collect();
+    Item { key: Some(key), tokens, shape: fnv(&[&shape]) }
 }
 
 fn compare_tables(
     (ta_index, ta): (usize, &Table),
     (tb_index, tb): (usize, &Table),
     prefix: &str,
-    heading: &[String],
+    heading: &[Rc<str>],
     out: &mut Vec<Change>,
     work: &mut Work,
 ) {
     let (ga, gb) = (grid(ta), grid(tb));
+    // Columns first: rows are then described by aligned columns, so a
+    // column reorder does not change which row a row pairs with.
+    let ((ia, headers_a), (ib, headers_b)) = (columns(&ga), columns(&gb));
+    let cols = pair(&ia, &ib, true, false, work);
+    let names = ColumnNames::new(&cols, (ia.len(), ib.len()), items_hash(&ia) <= items_hash(&ib));
     let rows = pair(
-        &ga.iter().map(|r| row_item(r)).collect::<Vec<_>>(),
-        &gb.iter().map(|r| row_item(r)).collect::<Vec<_>>(),
+        &ga.iter().map(|r| row_item(r, &names.a)).collect::<Vec<_>>(),
+        &gb.iter().map(|r| row_item(r, &names.b)).collect::<Vec<_>>(),
         false,
-        false,
-        work,
-    );
-    let width = |g: &[Vec<Option<String>>]| g.iter().map(Vec::len).max().unwrap_or(0);
-    let cols = pair(
-        &(0..width(&ga)).map(|c| column_item(&ga, c)).collect::<Vec<_>>(),
-        &(0..width(&gb)).map(|c| column_item(&gb, c)).collect::<Vec<_>>(),
-        true,
         false,
         work,
     );
@@ -745,7 +848,7 @@ fn compare_tables(
         id,
         kind: Kind::Table,
         status,
-        heading: heading.to_vec(),
+        heading: owned(heading),
         base,
         other,
         marks,
@@ -753,25 +856,35 @@ fn compare_tables(
 
     let (used_ra, used_rb): (HashSet<usize>, HashSet<usize>) =
         (rows.pairs.iter().map(|p| p.0).collect(), rows.pairs.iter().map(|p| p.1).collect());
-    let (used_ca, used_cb): (HashSet<usize>, HashSet<usize>) =
-        (cols.pairs.iter().map(|p| p.0).collect(), cols.pairs.iter().map(|p| p.1).collect());
-    for c in (0..width(&ga)).filter(|c| !used_ca.contains(c)) {
-        let header = ga.iter().find_map(|r| r.get(c).cloned().flatten()).unwrap_or_default();
+    // The column pair, by index into `cols.pairs`, each column is in.
+    let (mut pair_a, mut pair_b) = (vec![None; ia.len()], vec![None; ib.len()]);
+    for (k, &(ca, cb)) in cols.pairs.iter().enumerate() {
+        (pair_a[ca], pair_b[cb]) = (Some(k), Some(k));
+        if cols.moved.contains(&(ca, cb)) {
+            out.push(change(
+                format!("{prefix}c{}-{}", ca + 1, cb + 1),
+                Status::Moved,
+                Some(at(ta_index, None, Some(ca), headers_a[ca].clone())),
+                Some(at(tb_index, None, Some(cb), headers_b[cb].clone())),
+                None,
+            ));
+        }
+    }
+    for c in (0..ia.len()).filter(|&c| pair_a[c].is_none()) {
         out.push(change(
             format!("{prefix}c{}-", c + 1),
             Status::OnlyBase,
-            Some(at(ta_index, None, Some(c), header)),
+            Some(at(ta_index, None, Some(c), headers_a[c].clone())),
             None,
             None,
         ));
     }
-    for c in (0..width(&gb)).filter(|c| !used_cb.contains(c)) {
-        let header = gb.iter().find_map(|r| r.get(c).cloned().flatten()).unwrap_or_default();
+    for c in (0..ib.len()).filter(|&c| pair_b[c].is_none()) {
         out.push(change(
             format!("{prefix}c-{}", c + 1),
             Status::OnlyOther,
             None,
-            Some(at(tb_index, None, Some(c), header)),
+            Some(at(tb_index, None, Some(c), headers_b[c].clone())),
             None,
         ));
     }
@@ -785,7 +898,13 @@ fn compare_tables(
                 None,
             ));
         }
-        for &(ca, cb) in &cols.pairs {
+        // Only the column pairs either row reaches can differ, in column
+        // pair order.
+        let mut reached: Vec<usize> =
+            pair_a[..ga[ra].len()].iter().chain(&pair_b[..gb[rb].len()]).flatten().copied().collect();
+        reached.sort_unstable();
+        reached.dedup();
+        for (ca, cb) in reached.into_iter().map(|k| cols.pairs[k]) {
             let (x, y) = (at_grid(&ga, ra, ca), at_grid(&gb, rb, cb));
             if x == y {
                 continue;
@@ -823,8 +942,40 @@ fn compare_tables(
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, Kind, Place, Status, mark, strip_label};
+    use std::rc::Rc;
+
+    use super::{Change, Kind, Place, Side, Status, mark, strip_label};
+    use crate::docx::model::{Block, Document, Paragraph, View};
     use crate::textdiff::Marker;
+
+    #[test]
+    fn blocks_under_one_heading_share_its_text() {
+        let p = |outline: Option<u8>, text: &str| {
+            Block::Paragraph(Paragraph { outline, text: text.to_owned(), ..Paragraph::default() })
+        };
+        let long = "Heading ".repeat(8 * 1024);
+        let doc = Document {
+            view: View::Accept,
+            body: vec![p(Some(0), &long), p(None, "one"), p(None, "two"), p(Some(1), "Sub"), p(None, "three")],
+            sections: 1,
+            styles: Vec::new(),
+            revisions: Vec::new(),
+            not_compared: Vec::new(),
+            footnotes: 0,
+            endnotes: 0,
+            comments: 0,
+            pictures: 0,
+            macros: false,
+        };
+        let side = Side::new(&doc);
+        let heading = |k: usize| &side.blocks[k].heading;
+        // One path for the blocks under the heading, not a copy each.
+        assert!(Rc::ptr_eq(heading(1), heading(2)));
+        // A deeper path shares the text of the heading above it.
+        assert_eq!(heading(4).len(), 2);
+        assert!(Rc::ptr_eq(&heading(1)[0], &heading(4)[0]));
+        assert_eq!(side.blocks[4].heading(), [long.trim().to_owned(), "Sub".to_owned()]);
+    }
 
     #[test]
     fn marks_spend_their_budget_in_the_same_order_whichever_file_is_the_base() {

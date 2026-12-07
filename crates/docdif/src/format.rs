@@ -42,17 +42,19 @@ const MACRO_WORD_MAIN: &str = "application/vnd.ms-word.";
 
 /// The format of the file at `path`.
 pub fn detect(path: &Path) -> Result<Format, Error> {
-    // Opening a folder fails as "access denied" on Windows; say what it is.
-    if path.is_dir() {
-        return Err(Error::new(ErrorCode::FileNotFound, format!("{} is not a file", path.display())));
-    }
-    let mut head = [0u8; 8];
-    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).map_err(|e| match e.kind() {
+    let failed = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => {
             Error::new(ErrorCode::FileNotFound, format!("{} does not exist", path.display()))
         }
         _ => Error::new(ErrorCode::IoError, format!("reading {}: {e}", path.display())),
-    })?;
+    };
+    // Only a regular file is opened: a folder fails as "access denied" on
+    // Windows, and opening a FIFO on POSIX can block until a writer comes.
+    if !std::fs::metadata(path).map_err(failed)?.is_file() {
+        return Err(Error::new(ErrorCode::FileNotFound, format!("{} is not a file", path.display())));
+    }
+    let mut head = [0u8; 8];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).map_err(failed)?;
     let head = &head[..n];
     if head.starts_with(b"%PDF-") {
         return Ok(Format::Pdf);

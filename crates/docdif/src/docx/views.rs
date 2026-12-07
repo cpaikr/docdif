@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use super::diff::{Change, Comparison};
+use super::diff::{BlockPair, BlockRef, Change, Comparison, Status};
 use super::model::{Block, Document, Location, Revision, RevisionKind, Table};
 
 /// `inspect`: structure and counts, no document text.
@@ -232,6 +232,13 @@ pub fn text_listing(t: &Text) -> String {
             }
         }
     }
+    // A listing is never empty: an empty stdout is no document at all.
+    if t.blocks.is_empty() {
+        out.push_str(
+            "no paragraphs or tables
+",
+        );
+    }
     out
 }
 
@@ -240,6 +247,8 @@ fn location(at: &Location) -> String {
         Location::Paragraph { paragraph } => format!("p{paragraph}"),
         Location::Table { table, row, column: Some(column) } => format!("t{table}r{row}c{column}"),
         Location::Table { table, row, column: None } => format!("t{table}r{row}"),
+        Location::WholeTable { table } => format!("t{table}"),
+        Location::Section { section } => format!("s{section}"),
     }
 }
 
@@ -285,6 +294,10 @@ pub fn compare_listing(c: &Comparison) -> String {
         "blocks: {} same, {} changed, {} only in base, {} only in other, {} moved; {} change(s) listed",
         b.same, b.changed, b.only_base, b.only_other, b.moved, c.listed
     );
+    // With --all, every block pair first, then the changes.
+    for pair in c.blocks.iter().flatten() {
+        pair_listing(pair, &mut out);
+    }
     for ch in &c.changes {
         change_listing(ch, &mut out);
     }
@@ -295,10 +308,23 @@ pub fn compare_listing(c: &Comparison) -> String {
     out
 }
 
+fn status_name(status: Status) -> String {
+    serde_json::to_value(status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+fn pair_listing(pair: &BlockPair, out: &mut String) {
+    let tag = |r: Option<BlockRef>| match r {
+        Some(BlockRef::Paragraph(n)) => format!("p{n}"),
+        Some(BlockRef::Table(n)) => format!("t{n}"),
+        None => "-".to_owned(),
+    };
+    let _ = writeln!(out, "{:<10}{:<10}{} -> {}", "pair", status_name(pair.status), tag(pair.base), tag(pair.other));
+}
+
 fn change_listing(ch: &Change, out: &mut String) {
     let base = ch.base.as_ref().map_or_else(|| "-".to_owned(), place_tag);
     let other = ch.other.as_ref().map_or_else(|| "-".to_owned(), place_tag);
-    let status = serde_json::to_value(ch.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let status = status_name(ch.status);
     let _ = write!(out, "{:<10}{:<10}{base} -> {other}", ch.kind.as_str(), status);
     if !ch.heading.is_empty() {
         let _ = write!(out, "  [{}]", ch.heading.join(" > "));

@@ -27,7 +27,9 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     content not compared, and reader warnings;
   - [diff.rs](crates/docdif/src/docx/diff.rs): body comparison. Blocks
     align as one sequence keyed by heading text with typed labels (제3조,
-    1.1, (a)) dropped; paired tables align rows and columns, then cells;
+    1.1, (a)) dropped; paired tables align columns, then rows by their
+    cells in aligned columns (so a column reorder is one moved column),
+    then cells;
     changed text carries word marks. Each pairing runs in a fixed
     orientation and is turned round, so swapping inputs mirrors the result;
   - [views.rs](crates/docdif/src/docx/views.rs): the `inspect`, `text`,
@@ -97,6 +99,9 @@ Contract version 1, shared in shape with xldif and pptdif:
 - `ok` is true exactly when the exit status is 0. Exit 1 is a failure, 2 an
   invalid invocation (`error.code` `invalid_invocation`).
 - `metadata` is `{tool: "docdif", version, contract: "1"}`.
+- A `compare` warning about one input carries `side` (`base` or
+  `other`), and its message names the file with `(base)` or `(other)`
+  when both inputs have one file name.
 - `error.code` values are stable: `file_not_found`, `invalid_archive`,
   `unsupported_format`, `invalid_xml`, `invalid_argument`,
   `output_exists`, `io_error`, `format_mismatch`, `invalid_invocation`,

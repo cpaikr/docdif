@@ -329,6 +329,18 @@ fn text_filters_by_heading_and_paragraph() {
 }
 
 #[test]
+fn an_empty_text_selection_still_prints_a_listing() {
+    let dir = scratch("text_empty");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let text = docdif(["text", &doc, "--heading", "no such heading", "--format", "text"]);
+    assert_eq!(
+        listing(&text),
+        "no paragraphs or tables
+"
+    );
+}
+
+#[test]
 fn a_bad_paragraph_range_is_an_invalid_argument() {
     let dir = scratch("text_bad_range");
     let doc = write(&dir, "basic.docx", &basic().to_bytes());
@@ -477,8 +489,38 @@ fn compare_warns_once_per_side_with_tracked_changes() {
     let env = success(&docdif(["compare", &base, &other]), "compare");
     assert_eq!(warning_codes(&env), ["tracked_changes"]);
     assert!(env["warnings"][0]["message"].as_str().unwrap().contains("tracked.docx"));
+    assert_eq!(env["warnings"][0]["side"], "other");
     let text = docdif(["compare", &base, &other, "--format", "text"]);
     assert!(listing(&text).trim_end().ends_with("read with all of them accepted"), "{}", text.stdout);
+}
+
+#[test]
+fn warnings_name_the_side_of_two_inputs_with_one_file_name() {
+    let dir = scratch("compare_same_name");
+    let (v1, v2) = (dir.join("v1"), dir.join("v2"));
+    std::fs::create_dir_all(&v1).unwrap();
+    std::fs::create_dir_all(&v2).unwrap();
+    let base = write(&v1, "contract.docx", &tracked().to_bytes());
+    let other = write(&v2, "contract.docx", &tracked().to_bytes());
+    let env = success(&docdif(["compare", &base, &other]), "compare");
+    let warnings = env["warnings"].as_array().unwrap();
+    let seen: Vec<(&str, &str)> =
+        warnings.iter().map(|w| (w["side"].as_str().unwrap(), w["message"].as_str().unwrap())).collect();
+    assert_eq!(seen.len(), 2, "{warnings:?}");
+    assert_eq!(seen[0].0, "base");
+    assert!(seen[0].1.starts_with("contract.docx (base) has "), "{}", seen[0].1);
+    assert_eq!(seen[1].0, "other");
+    assert!(seen[1].1.starts_with("contract.docx (other) has "), "{}", seen[1].1);
+    // One file in two views is told apart the same way.
+    let env = success(&docdif(["compare", &base, &base, "--base-revisions", "reject"]), "compare");
+    let messages: Vec<&str> =
+        env["warnings"].as_array().unwrap().iter().map(|w| w["message"].as_str().unwrap()).collect();
+    assert!(messages[0].contains("(base)") && messages[0].ends_with("rejected"), "{messages:?}");
+    assert!(messages[1].contains("(other)") && messages[1].ends_with("accepted"), "{messages:?}");
+    // Different names keep their short labels.
+    let renamed = write(&v2, "contract-v2.docx", &tracked().to_bytes());
+    let env = success(&docdif(["compare", &base, &renamed]), "compare");
+    assert!(env["warnings"][0]["message"].as_str().unwrap().starts_with("contract.docx has "), "{env}");
 }
 
 #[test]
@@ -533,6 +575,15 @@ fn all_lists_every_block_pair() {
     assert_eq!(blocks.len() as u64, total(&r["summary"]["blocks"]));
     assert!(blocks.iter().any(|b| b["status"] == "same"), "unchanged pairs are listed too");
     assert!(blocks.iter().any(|b| b["status"] == "changed"));
+
+    // The text listing lists them too, one line per pair.
+    let text = docdif(["compare", &base, &other, "--all", "--format", "text"]);
+    let pairs: Vec<&str> = listing(&text).lines().filter(|l| l.starts_with("pair ")).collect();
+    assert_eq!(pairs.len(), blocks.len(), "{}", text.stdout);
+    assert!(pairs.contains(&"pair      same      p1 -> p2"), "{}", text.stdout);
+    assert!(pairs.contains(&"pair      onlyOther - -> p1"), "{}", text.stdout);
+    let text = docdif(["compare", &base, &other, "--format", "text"]);
+    assert!(!listing(&text).lines().any(|l| l.starts_with("pair ")), "{}", text.stdout);
 }
 
 #[test]
@@ -613,6 +664,34 @@ fn two_formats_are_a_format_mismatch() {
     // A PDF alone, or two PDFs, is a format docdif does not read yet.
     failure(&docdif(["inspect", &pdf]), "inspect", 1, "unsupported_format");
     failure(&docdif(["compare", &pdf, &pdf]), "compare", 1, "unsupported_format");
+}
+
+#[test]
+fn hwpx_is_told_apart_from_word_by_its_mimetype() {
+    let dir = scratch("hwpx");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in [("mimetype", "application/hwp+zip"), ("Contents/section0.xml", "<sec/>")] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    // Named .docx, so only its content can say what it is.
+    let hwpx = write(&dir, "report.docx", &zip.finish().unwrap().into_inner());
+    let env = failure(&docdif(["inspect", &hwpx]), "inspect", 1, "unsupported_format");
+    assert!(env["error"]["message"].as_str().unwrap().contains("hwpx"), "{}", env["error"]);
+    let env = failure(&docdif(["compare", &doc, &hwpx]), "compare", 1, "format_mismatch");
+    assert!(env["error"]["message"].as_str().unwrap().contains("hwpx"), "{}", env["error"]);
+    failure(&docdif(["compare", &hwpx, &doc]), "compare", 1, "format_mismatch");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused_without_waiting_for_a_writer() {
+    let dir = scratch("fifo");
+    let fifo = dir.join("pipe.docx");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let fifo = fifo.to_str().unwrap();
+    failure(&docdif(["inspect", fifo]), "inspect", 1, "file_not_found");
 }
 
 // --- compare -o ---

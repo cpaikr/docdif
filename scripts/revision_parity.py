@@ -39,12 +39,14 @@ def blocks(exe: str, path: Path, view: str | None) -> list | None:
     return [["p", b["text"]] if "paragraph" in b else ["t", b["rows"]] for b in env["result"]["blocks"]]
 
 
-def tracked(exe: str, path: Path) -> bool:
+def tracked(exe: str, path: Path) -> bool | None:
+    """Whether the document has tracked changes; `None` when docdif could
+    not inspect it, which is a failure, not a document to skip."""
     proc = subprocess.run([exe, "inspect", str(path)], capture_output=True)
     try:
         return json.loads(proc.stdout.decode("utf-8"))["result"]["trackedChanges"] > 0
     except (ValueError, KeyError, TypeError):
-        return False
+        return None
 
 
 def resolved(app, source: Path, out: Path, accept: bool) -> None:
@@ -74,11 +76,15 @@ def main(argv: list[str]) -> int:
         return 2
     # Absolute paths: Word resolves relative ones against its own folder.
     exe, docs = str(Path(args[0]).resolve()), [Path(a).resolve() for a in args[1:]]
-    tracked_docs = [path for path in docs if tracked(exe, path)]
-    checked = failed = 0
+    found = [(path, tracked(exe, path)) for path in docs]
+    unreadable = [path for path, has in found if has is None]
+    for path in unreadable:
+        print(f"  docdif could not inspect {path.name if show else 'a document'}")
+    tracked_docs = [path for path, has in found if has]
+    checked, failed = 0, len(unreadable)
     if not tracked_docs:
-        print("  revision parity: 0 tracked document(s), 0 view(s) differ")
-        return 0
+        print(f"  revision parity: 0 tracked document(s), {failed} could not be inspected")
+        return 1 if failed else 0
     # Everything Word writes goes here, and the folder is removed at the end.
     work = Path(tempfile.mkdtemp(prefix="docdif-rev-"))
     app = None
@@ -113,7 +119,10 @@ def main(argv: list[str]) -> int:
         if app is not None:
             close(app)
         shutil.rmtree(work, ignore_errors=True)
-    print(f"  revision parity: {checked} tracked document(s), {failed} view(s) differ")
+    print(
+        f"  revision parity: {checked} tracked document(s), {failed - len(unreadable)} view(s) differ, "
+        f"{len(unreadable)} could not be inspected"
+    )
     return 1 if failed else 0
 
 

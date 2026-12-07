@@ -90,7 +90,13 @@ def main(argv: list[str]) -> int:
         if tracked:
             skipped += 1
             continue
-        theirs = oracle(path)
+        try:
+            theirs = oracle(path)
+        except Exception as error:  # noqa: BLE001 - python-docx refuses some packages docdif reads
+            # The message may quote the path, so it is shown only with --show.
+            failed += 1
+            print(f"  python-docx could not read {f'{path}: {error}' if show else 'a document'}")
+            continue
         checked += 1
         if ours != theirs:
             failed += 1

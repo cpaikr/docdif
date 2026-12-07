@@ -3,8 +3,8 @@
 //! cells; typed labels; boilerplate; tracked-change views; and the
 //! self-compare and mirror properties.
 
-use docdif::docx::diff::{Change, CompareOptions, Comparison, Kind, Place, Status, StatusCounts, compare};
-use docdif::docx::model::{Document, View};
+use docdif::docx::diff::{AlignMode, Change, CompareOptions, Comparison, Kind, Place, Status, StatusCounts, compare};
+use docdif::docx::model::{Block, Cell, Document, Paragraph, Row as TableRow, Table, View};
 use docdif::docx::read_bytes;
 use docdif_fixtures::{RawDocument, paragraph, styled, table, with_headings};
 use std::fmt::Write as _;
@@ -193,6 +193,103 @@ fn a_table_and_a_paragraph_moved_past_each_other() {
     assert_eq!(rows(&result), [row("body:t1:t1:table", Kind::Table, Status::Moved, Some("t1"), Some("t1"))]);
 }
 
+#[test]
+fn two_columns_swapped_are_one_column_moved() {
+    let swapped: Vec<Vec<&str>> = fees().into_iter().map(|r| vec![r[0], r[2], r[1]]).collect();
+    let result = run(&table_doc(&fees()), &table_doc(&swapped));
+    let changes = rows(&result);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let (id, kind, status, base, other) = &changes[0];
+    assert_eq!((kind, status), (&Kind::Table, &Status::Moved));
+    assert!(id == "body:t1:t1:c2-3" || id == "body:t1:t1:c3-2", "{id}");
+    assert!(
+        base.as_deref().is_some_and(|b| b.starts_with("t1c")) && other.as_deref().is_some_and(|o| o.starts_with("t1c"))
+    );
+}
+
+#[test]
+fn a_column_swap_does_not_pair_a_row_with_another_row() {
+    // "Paris" is in the first column of one row and the second of the
+    // other; swapping the columns moves it between the rows' first cells.
+    let base: Vec<Vec<&str>> = vec![vec!["Paris", "Rome"], vec!["Berlin", "Paris"]];
+    let other: Vec<Vec<&str>> = vec![vec!["Rome", "Paris"], vec!["Paris", "Berlin"]];
+    let result = run(&table_doc(&base), &table_doc(&other));
+    let changes = rows(&result);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!((changes[0].1, changes[0].2), (Kind::Table, Status::Moved));
+    assert!(changes[0].0.starts_with("body:t1:t1:c"), "{changes:?}");
+}
+
+#[test]
+fn blank_tables_and_rows_are_the_same_in_a_self_comparison() {
+    let doc = body(&[
+        paragraph(CLAUSES[0]),
+        table(&[&[""]]),
+        paragraph(CLAUSES[1]),
+        table(&[&["Item", "Fee"], &["", ""], &["Repair", "75"]]),
+        table(&[&[" ", ""], &["", ""]]),
+    ]);
+    let result = run(&doc, &doc);
+    assert!(result.changes.is_empty(), "{:#?}", result.changes);
+    assert_eq!(result.summary.blocks, counts(5, 0, 0, 0, 0));
+    // A blank table still pairs with a blank table, not with one that has text.
+    let other = body(&[paragraph(CLAUSES[0]), table(&[&["Item"]]), paragraph(CLAUSES[1])]);
+    let result = run(&body(&[paragraph(CLAUSES[0]), table(&[&[""]]), paragraph(CLAUSES[1])]), &other);
+    assert_eq!(result.summary.blocks, counts(2, 0, 1, 1, 0));
+}
+
+#[test]
+fn a_paragraph_replaced_by_a_table_stays_at_its_position() {
+    let base = body(&paragraphs(&[CLAUSES[0], CLAUSES[1]]));
+    let rows_: Vec<&[&str]> = FEES.iter().map(<[&str; 3]>::as_slice).collect();
+    let other = body(&[table(&rows_), paragraph(CLAUSES[2])]);
+    let options = CompareOptions { align: AlignMode::Position, ..CompareOptions::default() };
+    let result = compare(&base, &other, &options);
+    let ids: Vec<&str> = result.changes.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["body:p1:-:paragraph", "body:-:t1:table", "body:p2:p1:text"]);
+    // A limit keeps the first block's replacement, not the later edit.
+    let limited = compare(&base, &other, &CompareOptions { limit: 1, ..options });
+    assert_eq!(limited.changes[0].id, "body:p1:-:paragraph");
+}
+
+/// A body of `n` paragraphs, each its own text.
+fn numbered(n: usize) -> Document {
+    let body = (0..n).map(|k| Block::Paragraph(Paragraph { text: format!("clause {k}"), ..Paragraph::default() }));
+    Document { body: body.collect(), ..read(&with_headings(""), View::Accept) }
+}
+
+#[test]
+fn many_deletions_after_many_kept_blocks_are_placed_without_rescanning() {
+    // Each deletion's place is the kept block before it: scanning every
+    // kept pair for each would be 10^10 steps.
+    let n = 100_000;
+    let options = CompareOptions { align: AlignMode::Position, limit: 1, ..CompareOptions::default() };
+    let result = compare(&numbered(2 * n), &numbered(n), &options);
+    assert_eq!(result.summary.blocks, counts(n, 0, n, 0, 0));
+    assert_eq!(result.changes[0].id, format!("body:p{}:-:paragraph", n + 1));
+}
+
+#[test]
+fn a_wide_row_over_many_short_rows_is_compared_without_a_full_grid_scan() {
+    // One row of n cells above n one-cell rows: n² grid positions, of
+    // which only 2n hold a cell.
+    let n = 50_000;
+    let cell = |text: String| Cell {
+        span: 1,
+        merged_up: false,
+        blocks: vec![Block::Paragraph(Paragraph { text, ..Paragraph::default() })],
+    };
+    let mut rows_ = vec![TableRow { before: 0, cells: (0..n).map(|k| cell(format!("head {k}"))).collect() }];
+    rows_.extend((0..n).map(|k| TableRow { before: 0, cells: vec![cell(format!("row {k}"))] }));
+    let doc = Document { body: vec![Block::Table(Table { rows: rows_ })], ..read(&with_headings(""), View::Accept) };
+    let mut edited = doc.clone();
+    let Block::Table(t) = &mut edited.body[0] else { unreachable!() };
+    t.rows[n].cells[0] = cell("row edited".to_owned());
+    let result = run(&doc, &edited);
+    assert_eq!(rows(&result).len(), 1, "{:?}", rows(&result));
+    assert_eq!(result.changes[0].id, format!("body:t1:t1:r{0}-{0}c1-1", n + 1));
+}
+
 // Typed labels: an article inserted renumbers every later one by hand.
 
 #[test]
@@ -302,6 +399,53 @@ fn boilerplate_does_not_pair_across_articles() {
             row("body:p9:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p9"), None),
             row("body:-:p10:paragraph", Kind::Paragraph, Status::OnlyOther, None, Some("p10")),
         ]
+    );
+}
+
+#[test]
+fn boilerplate_moved_unchanged_to_another_article_is_not_a_move() {
+    // As above, but article 4's new notice repeats article 2's word for
+    // word: it is still one of several near twins, so it pairs only in order.
+    let base = body(&[
+        styled("Heading2", "Article 1 (Collection)"),
+        paragraph(CLAUSES[1]),
+        notice("ten"),
+        styled("Heading2", "Article 2 (Inspection)"),
+        paragraph(CLAUSES[2]),
+        notice("twenty"),
+        styled("Heading2", "Article 3 (Repair)"),
+        paragraph(CLAUSES[3]),
+        notice("thirty"),
+        styled("Heading2", "Article 4 (Return)"),
+        paragraph(CLAUSES[5]),
+    ]);
+    let other = body(&[
+        styled("Heading2", "Article 1 (Collection)"),
+        paragraph(CLAUSES[1]),
+        notice("ten"),
+        styled("Heading2", "Article 2 (Inspection)"),
+        paragraph(CLAUSES[2]),
+        styled("Heading2", "Article 3 (Repair)"),
+        paragraph(CLAUSES[3]),
+        styled("Heading2", "Article 4 (Return)"),
+        paragraph(CLAUSES[5]),
+        notice("twenty"),
+    ]);
+    let result = run(&base, &other);
+    assert_eq!(
+        rows(&result),
+        [
+            row("body:p6:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p6"), None),
+            row("body:p9:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p9"), None),
+            row("body:-:p10:paragraph", Kind::Paragraph, Status::OnlyOther, None, Some("p10")),
+        ]
+    );
+    // A paragraph with no near twin that moved unchanged is still a move.
+    let base = body(&paragraphs(&[CLAUSES[0], CLAUSES[1], CLAUSES[2], CLAUSES[3]]));
+    let other = body(&paragraphs(&[CLAUSES[1], CLAUSES[2], CLAUSES[3], CLAUSES[0]]));
+    assert_eq!(
+        rows(&run(&base, &other)),
+        [row("body:p1:p4:paragraph", Kind::Paragraph, Status::Moved, Some("p1"), Some("p4"))]
     );
 }
 
@@ -430,6 +574,8 @@ enum Edit {
     Insert(usize, Gen),
     Word(usize, usize, usize),
     Move(usize, usize),
+    /// Swaps two columns of a table.
+    Columns(usize, usize, usize),
 }
 
 fn gen_edit() -> impl Strategy<Value = Edit> {
@@ -438,6 +584,7 @@ fn gen_edit() -> impl Strategy<Value = Edit> {
         (any::<usize>(), gen_block()).prop_map(|(at, b)| Edit::Insert(at, b)),
         (any::<usize>(), any::<usize>(), 0..WORDS.len()).prop_map(|(at, k, w)| Edit::Word(at, k, w)),
         (any::<usize>(), any::<usize>()).prop_map(|(from, to)| Edit::Move(from, to)),
+        (any::<usize>(), any::<usize>(), any::<usize>()).prop_map(|(at, x, y)| Edit::Columns(at, x, y)),
     ]
 }
 
@@ -466,6 +613,14 @@ fn apply(blocks: &[Gen], edits: &[Edit]) -> Vec<Gen> {
             Edit::Move(from, to) if n > 0 => {
                 let b = out.remove(from % n);
                 out.insert(to % n, b);
+            }
+            Edit::Columns(at, x, y) if n > 0 => {
+                if let Gen::Table(rows) = &mut out[at % n] {
+                    for row in rows {
+                        let len = row.len();
+                        row.swap(x % len, y % len);
+                    }
+                }
             }
             _ => {}
         }

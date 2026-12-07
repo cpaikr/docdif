@@ -355,11 +355,83 @@ fn nested_revision_containers_record_their_text_once() {
     let recorded: Vec<(RevisionKind, usize)> = doc.revisions.iter().map(|r| (r.kind, r.text.len())).collect();
     assert_eq!(recorded, [(RevisionKind::Insert, 1000)]);
 
-    // A container of another kind inside still records its own change.
+    // A container of another kind inside still records its own change,
+    // after the one around it: revisions are in document order.
     let body = format!(r"<w:p><w:ins {BY}><w:del {BY}><w:r><w:delText>b</w:delText></w:r></w:del></w:ins></w:p>");
     let doc = read(&RawDocument::new(&body), View::Accept);
     let recorded: Vec<(RevisionKind, &str)> = doc.revisions.iter().map(|r| (r.kind, r.text.as_str())).collect();
-    assert_eq!(recorded, [(RevisionKind::Delete, "b"), (RevisionKind::Insert, "b")]);
+    assert_eq!(recorded, [(RevisionKind::Insert, "b"), (RevisionKind::Delete, "b")]);
+}
+
+fn limited(doc: &RawDocument, max_records: usize) -> Result<Document, docdif::Error> {
+    let limits = docdif::Limits { max_records, ..docdif::Limits::default() };
+    docdif::docx::read_bytes_with(doc.to_bytes(), View::Accept, &limits)
+}
+
+#[test]
+fn kept_styles_count_against_the_record_limit() {
+    let style =
+        |n: u8| format!(r#"<w:style w:type="paragraph" w:styleId="S{n}"><w:name w:val="Style {n}"/></w:style>"#);
+    let styles = [style(1), style(2), style(3)].concat();
+    // One paragraph and one run: two records, and three styles.
+    let doc = RawDocument::new(&paragraph("x")).styles(&styles);
+    assert_eq!(limited(&doc, 2).unwrap_err().code, ErrorCode::InvalidArchive);
+    assert_eq!(limited(&doc, 4).unwrap_err().code, ErrorCode::InvalidArchive);
+    assert!(limited(&doc, 5).is_ok());
+}
+
+#[test]
+fn tables_and_rows_count_against_the_record_limit() {
+    let empty_tables = RawDocument::new("<w:tbl></w:tbl><w:tbl></w:tbl>");
+    assert_eq!(limited(&empty_tables, 1).unwrap_err().code, ErrorCode::InvalidArchive);
+    assert_eq!(limited(&empty_tables, 2).unwrap().tables().count(), 2);
+    let empty_rows = RawDocument::new("<w:tbl><w:tr></w:tr><w:tr></w:tr></w:tbl>");
+    assert_eq!(limited(&empty_rows, 2).unwrap_err().code, ErrorCode::InvalidArchive);
+    assert_eq!(limited(&empty_rows, 3).unwrap().tables().next().unwrap().rows.len(), 2);
+}
+
+#[test]
+fn a_long_run_of_removed_marks_joins_in_one_pass() {
+    // Each paragraph's mark is deleted, so accepting joins all of them.
+    // Copying the text joined so far at every join would move about 10^11
+    // bytes here.
+    let text = "y".repeat(200);
+    let gone = format!(
+        r#"<w:p><w:pPr><w:rPr><w:del {BY}/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#
+    );
+    let n = 50_000;
+    let body = format!("{}{}", gone.repeat(n), paragraph("end"));
+    let doc = read(&RawDocument::new(&body), View::Accept);
+    let joined = texts(&doc);
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].len(), n * text.len() + 3);
+    assert!(joined[0].starts_with("yyy") && joined[0].ends_with("yend"));
+}
+
+#[test]
+fn revisions_are_placed_at_the_structure_they_change() {
+    let change = |name: &str| format!("<w:{name} {BY}/>");
+    let body = format!(
+        "{}<w:ins {BY}>{}</w:ins><w:tbl><w:tblPr>{}</w:tblPr><w:tr><w:tc>{}</w:tc></w:tr><w:tr><w:trPr>{}</w:trPr><w:tc>{}</w:tc></w:tr></w:tbl>",
+        paragraph("before"),
+        paragraph("inserted"),
+        change("tblPrChange"),
+        paragraph("one"),
+        change("trPrChange"),
+        paragraph("two"),
+    );
+    let doc = RawDocument::new(&body).section(&change("sectPrChange"));
+    let at: Vec<(RevisionKind, Location)> = read(&doc, View::Accept).revisions.iter().map(|r| (r.kind, r.at)).collect();
+    assert_eq!(
+        at,
+        [
+            // Around a whole paragraph: at that paragraph, not the one before.
+            (RevisionKind::Insert, Location::Paragraph { paragraph: 2 }),
+            (RevisionKind::Format, Location::WholeTable { table: 1 }),
+            (RevisionKind::Format, Location::Table { table: 1, row: 2, column: None }),
+            (RevisionKind::Format, Location::Section { section: 1 }),
+        ]
+    );
 }
 
 #[test]

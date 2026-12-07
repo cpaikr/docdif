@@ -75,7 +75,9 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
     let part_of = |kind: &str| rels.iter().find(|r| r.kind == kind && !r.external).map(|r| r.target.clone());
 
     let styles = match part_of("styles") {
-        Some(part) => pkg.read_text(&part)?.map(|t| read_styles(&t, &part)).transpose()?.unwrap_or_default(),
+        Some(part) => {
+            pkg.read_text(&part)?.map(|t| read_styles(&t, &part, limits.max_records)).transpose()?.unwrap_or_default()
+        }
         None => Vec::new(),
     };
     let mut count = |kind: &str, element: &str| -> Result<usize, Error> {
@@ -88,18 +90,7 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
     let comments = count("comments", "comment")?;
     let headers = rels.iter().filter(|r| r.kind == "header" || r.kind == "footer").count();
 
-    let mut reader = Reader {
-        view,
-        styles: &styles,
-        revisions: Vec::new(),
-        found: BTreeMap::new(),
-        sections: 0,
-        written_paragraphs: 0,
-        written_tables: 0,
-        at: Location::Paragraph { paragraph: 0 },
-        records: 0,
-        max_records: limits.max_records,
-    };
+    let mut reader = Reader::new(view, &styles, limits.max_records);
     let mut parser = Parser::new(&text, &main);
     let body = reader.document(&mut parser)?;
     let pictures = reader.count("pictures");
@@ -134,8 +125,19 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
     })
 }
 
-/// Paragraph styles, with outline levels.
-fn read_styles(text: &str, part: &str) -> Result<Vec<Style>, Error> {
+/// The error for a document holding more than `max` records.
+fn too_many(max: usize) -> Error {
+    Error::new(
+        ErrorCode::InvalidArchive,
+        format!(
+            "the document holds more than {max} styles, paragraphs, runs, tables, rows, cells, and tracked changes"
+        ),
+    )
+}
+
+/// Paragraph styles, with outline levels; each kept style is one of the
+/// document's `max_records`.
+fn read_styles(text: &str, part: &str, max_records: usize) -> Result<Vec<Style>, Error> {
     let mut p = Parser::new(text, part);
     let mut out = Vec::new();
     loop {
@@ -174,6 +176,9 @@ fn read_styles(text: &str, part: &str) -> Result<Vec<Style>, Error> {
                 if paragraph && !style.id.is_empty() {
                     if style.name.is_empty() {
                         style.name.clone_from(&style.id);
+                    }
+                    if out.len() >= max_records {
+                        return Err(too_many(max_records));
                     }
                     out.push(style);
                 }
@@ -233,7 +238,12 @@ struct Reader<'s> {
     /// revision locations.
     written_paragraphs: usize,
     written_tables: usize,
+    /// Where a revision read now is: the body paragraph, table, row, cell,
+    /// or section being read.
     at: Location,
+    /// Revisions, by index, around whole blocks: each is placed at the
+    /// first body block it holds, once that block starts.
+    awaiting: Vec<usize>,
     records: usize,
     max_records: usize,
 }
@@ -268,7 +278,24 @@ fn is_format_change(name: &str) -> bool {
     )
 }
 
-impl Reader<'_> {
+impl<'s> Reader<'s> {
+    fn new(view: View, styles: &'s [Style], max_records: usize) -> Self {
+        Reader {
+            view,
+            styles,
+            revisions: Vec::new(),
+            found: BTreeMap::new(),
+            sections: 0,
+            written_paragraphs: 0,
+            written_tables: 0,
+            at: Location::Paragraph { paragraph: 0 },
+            awaiting: Vec::new(),
+            // The styles kept are records too.
+            records: styles.len(),
+            max_records,
+        }
+    }
+
     fn count(&self, what: &'static str) -> usize {
         self.count_named(what)
     }
@@ -284,19 +311,16 @@ impl Reader<'_> {
     fn record(&mut self) -> Result<(), Error> {
         self.records += 1;
         if self.records > self.max_records {
-            return Err(Error::new(
-                ErrorCode::InvalidArchive,
-                format!(
-                    "the document holds more than {} paragraphs, runs, cells, and tracked changes",
-                    self.max_records
-                ),
-            ));
+            return Err(too_many(self.max_records));
         }
         Ok(())
     }
 
-    /// Records a tracked change; each counts against the record limit.
-    fn revision(&mut self, kind: RevisionKind, e: &Element, text: String) -> Result<(), Error> {
+    /// Records a tracked change at its start tag, so the list is in
+    /// document order with an enclosing change before those it holds; each
+    /// counts against the record limit. Returns its index, for text found
+    /// later.
+    fn revision(&mut self, kind: RevisionKind, e: &Element, text: String) -> Result<usize, Error> {
         self.record()?;
         self.revisions.push(Revision {
             kind,
@@ -305,15 +329,36 @@ impl Reader<'_> {
             text,
             at: self.at,
         });
-        Ok(())
+        Ok(self.revisions.len() - 1)
     }
 
+    /// A body block starts at `at`: revisions read from now on are there,
+    /// and so are those around it still waiting for a place.
+    fn body_block(&mut self, at: Location) {
+        self.at = at;
+        for index in self.awaiting.drain(..) {
+            self.revisions[index].at = at;
+        }
+    }
+
+    /// The body of the main part: the `w:body` child of its root. The rest
+    /// of the part is read too, so a part cut short after the body fails.
     fn document(&mut self, p: &mut Parser<'_>) -> Result<Vec<Block>, Error> {
+        let no_body = || Error::new(ErrorCode::InvalidXml, "the main part has no body");
         loop {
             match p.next()? {
-                Event::Start(e) if e.name == "body" => return self.blocks(p, true),
-                Event::Eof => return Err(Error::new(ErrorCode::InvalidXml, "the main part has no body")),
+                Event::Start(_) => break,
+                Event::Eof => return Err(no_body()),
                 _ => {}
+            }
+        }
+        let mut body = None;
+        loop {
+            match p.next()? {
+                Event::Start(e) if e.name == "body" && body.is_none() => body = Some(self.blocks(p, true)?),
+                Event::Start(_) => p.skip_element()?,
+                Event::End(_) | Event::Text(_) => {}
+                Event::Eof => return body.ok_or_else(no_body),
             }
         }
     }
@@ -360,12 +405,15 @@ impl Reader<'_> {
             "p" => {
                 if body {
                     self.written_paragraphs += 1;
-                    self.at = Location::Paragraph { paragraph: self.written_paragraphs };
+                    self.body_block(Location::Paragraph { paragraph: self.written_paragraphs });
                 }
                 let raw = self.paragraph(p)?;
                 let mut paragraph = raw.paragraph;
-                if let Some(before) = pending.take() {
-                    paragraph.text.insert_str(0, &before.text);
+                // The joined text grows at its end, so a run of removed
+                // marks costs its length once, not once per join.
+                if let Some(mut before) = pending.take() {
+                    before.text.push_str(&paragraph.text);
+                    paragraph.text = before.text;
                 }
                 if raw.joins_next {
                     *pending = Some(paragraph);
@@ -376,6 +424,7 @@ impl Reader<'_> {
             "tbl" => {
                 if body {
                     self.written_tables += 1;
+                    self.body_block(Location::WholeTable { table: self.written_tables });
                 }
                 // A table gone in this view leaves the paragraphs around it
                 // adjacent, so a pending paragraph waits for the next one.
@@ -390,6 +439,9 @@ impl Reader<'_> {
             "AlternateContent" => self.alternate_blocks(p, body, out, pending)?,
             "sectPr" => {
                 self.sections += 1;
+                if body {
+                    self.at = Location::Section { section: self.sections };
+                }
                 self.scan_format_changes(p)?;
             }
             name if container_kind(name).is_some() => {
@@ -397,6 +449,10 @@ impl Reader<'_> {
                 // Unverified (TODO.md "Verification"): no Word-saved
                 // document shows one yet.
                 let kind = container_kind(name).expect("checked");
+                let index = self.revision(kind, e, String::new())?;
+                if body {
+                    self.awaiting.push(index);
+                }
                 if kept(kind, self.view) {
                     self.blocks_into(p, body, out, pending)?;
                 } else {
@@ -405,7 +461,8 @@ impl Reader<'_> {
                     let (mut gone, mut gone_pending) = (Vec::new(), None);
                     self.blocks_into(p, body, &mut gone, &mut gone_pending)?;
                 }
-                self.revision(kind, e, String::new())?;
+                // An empty container stays where it began.
+                self.awaiting.retain(|&i| i != index);
             }
             _ => p.skip_element()?,
         }
@@ -602,10 +659,11 @@ impl Reader<'_> {
                 if open.iter().any(|(k, _)| *k == kind) {
                     self.inline_children(p, stays, text, open)?;
                 } else {
+                    let index = self.revision(kind, e, String::new())?;
                     open.push((kind, String::new()));
                     self.inline_children(p, stays, text, open)?;
                     let (_, inner) = open.pop().expect("pushed above");
-                    self.revision(kind, e, inner)?;
+                    self.revisions[index].text = inner;
                 }
             }
             "pPr" | "sdtPr" | "sdtEndPr" | "Fallback" | "rPr" | "ctrlPr" => p.skip_element()?,
@@ -723,6 +781,7 @@ impl Reader<'_> {
     /// A table, or `None` when tracked row changes remove every row in
     /// this view.
     fn table(&mut self, p: &mut Parser<'_>, body: bool) -> Result<Option<Table>, Error> {
+        self.record()?;
         let mut table = Table::default();
         let table_index = self.written_tables;
         let mut written_rows = 0;
@@ -795,6 +854,10 @@ impl Reader<'_> {
         table: usize,
         row: usize,
     ) -> Result<Option<Row>, Error> {
+        self.record()?;
+        if body {
+            self.at = Location::Table { table, row, column: None };
+        }
         let mut out = Row::default();
         let mut keep = true;
         let mut column = 0;
@@ -818,9 +881,6 @@ impl Reader<'_> {
                                         at = out.before;
                                     }
                                     if let Some(kind) = kind {
-                                        if body {
-                                            self.at = Location::Table { table, row, column: None };
-                                        }
                                         self.revision(kind, &c, String::new())?;
                                         keep &= kept(kind, self.view);
                                     } else if is_format_change(&c.name) {
@@ -967,5 +1027,29 @@ fn descendant_names(p: &mut Parser<'_>) -> Result<Vec<String>, Error> {
             Event::Text(_) => {}
             Event::Eof => return Err(Error::new(ErrorCode::InvalidXml, "the main part ends early")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reader, View};
+    use crate::xml::Parser;
+    use crate::{Error, ErrorCode};
+
+    fn body_of(xml: &str) -> Result<usize, Error> {
+        Reader::new(View::Accept, &[], 100).document(&mut Parser::new(xml, "word/document.xml")).map(|b| b.len())
+    }
+
+    #[test]
+    fn the_body_is_the_roots_child_and_the_rest_of_the_part_is_read() {
+        let p = "<w:p><w:r><w:t>x</w:t></w:r></w:p>";
+        let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        assert_eq!(body_of(&format!("<w:document {ns}><w:body>{p}</w:body></w:document>")).unwrap(), 1);
+        // Cut short after the body: the root never closes.
+        let cut = body_of(&format!("<w:document {ns}><w:body>{p}</w:body>")).unwrap_err();
+        assert_eq!(cut.code, ErrorCode::InvalidXml);
+        // A body nested deeper is not the document's body.
+        let nested = body_of(&format!("<w:document {ns}><w:x><w:body>{p}</w:body></w:x></w:document>")).unwrap_err();
+        assert_eq!(nested.code, ErrorCode::InvalidXml);
     }
 }
