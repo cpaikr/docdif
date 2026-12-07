@@ -1,0 +1,298 @@
+# docdif build plan
+
+`docdif` compares two documents and reports what changed: paragraphs,
+tables, footnotes, headers and footers, pictures, and page setup.
+Paragraphs are matched by content, so an inserted or moved clause is one
+change, not every paragraph after it. It ships as a standalone CLI with two
+outputs: JSON for agents, and a self-contained side-by-side HTML report for
+people. An agent skill teaches agents to drive it.
+
+The first format is Word (`.docx`). PDF, HWP, and HWPX follow in that
+order, each compared only against its own format.
+
+It is a sibling of `../xldif` (Excel) and `../pptdif` (PowerPoint): the
+same process contract, report style, and repository conventions, and their
+container reader and alignment engine as its starting point. What is new is
+the document model, tracked changes, computed numbering, and a report that
+shows running text rather than grids or slides.
+
+Status:
+- Drafted on 2026-12-07 from a reading of pptdif at `4403b1b` and xldif at
+  `baee179`, and a discussion with the maintainer. Nothing is built.
+- Next action: M0.
+
+## Decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Build or reuse | Build, to be confirmed by the M0 survey | The siblings found no tool that aligns by content and gives agents a change list without Office. The survey checks whether that holds for Word: Word's own Compare (`Application.CompareDocuments`), Open-Xml-PowerTools `WmlComparer`, python-redlines, docx4j, pandoc-based diffs, and the commercial redliners (Draftable, Litera) |
+| Formats | `.docx` first, then PDF, HWP, HWPX. Same-format pairs only; a `.docx` against a `.pdf` is refused (`format_mismatch`) | Decided 2026-12-07. Each format keeps its own model and comparison, so each can go as deep as its format allows. The cost is accepted: no draft-against-signed-PDF comparison, and the comparison is written once per format |
+| Layout for later formats | One `docdif` executable. In `crates/docdif`, format-neutral modules at the top (`package`, `xml`, `align`, `textdiff`, `error`, the report shell) and everything Word-specific under `docx/`. The format is told from content, not the extension, and results carry `format` | Later formats add a sibling module tree without moving Word code. Nothing else is built for them now |
+| Relation to xldif and pptdif | Copy `package`, `xml`, `align`, `textdiff`, and `error` from pptdif `4403b1b`, each with a header naming its origin. No path or git dependency | pptdif's rule. This is the third copy: extract a shared crate once docdif's M1 shows what the three really share |
+| Language and layout | Rust workspace: `crates/docdif` (library, no process I/O), `crates/docdif-cli` (clap, process contract), `crates/docdif-fixtures` (test documents) | Same boundaries, lints (clippy pedantic, `unsafe_code = "forbid"`), release profile, and licence (Elastic-2.0) as the siblings |
+| Reader | Own read-only OOXML reader on `zip` + `quick-xml` | A diff needs exact control over tracked changes, numbering, and hostile-input bounds |
+| File types | `.docx` and `.docm` (macros not diffed), read as saved. `.doc`, `.rtf`, and password-protected documents through a copy Word saves as `.docx`, where Word is installed; elsewhere `unsupported_format` | xldif's rule: the converter's format knowledge is not duplicated, and the copy goes through the same reader |
+| Word's role | A converter for inputs the reader rejects, and a test oracle (numbering labels, accepted text). Never the reader, never a renderer | JSON results must not depend on Word being installed |
+| Tracked changes | Each file is compared as its accepted text by default: what Word shows on opening (Simple Markup). `--revisions reject` compares the original text instead, per side. A `tracked_changes` warning gives the count per file | Decided 2026-12-07. A file with tracked changes holds two texts; a comparison needs one per side, and the accepted one is what a reader sees |
+| v1 documents | Contracts and legal text, and reports and opinions | Decided 2026-12-07. So v1 covers clause numbering, footnotes, cross-references, tables of figures, headers and footers. Formatting through the style chain and comments come after v1 |
+| Computed content | Clause numbers, tables of contents, page numbers, cross-references, and dates Word recomputes are not edits; they are counted apart | Inserting one clause renumbers every later one; that is noise |
+| Locations | A change is located by its heading path, computed clause number, and paragraph index in each file. Never by page | Page numbers exist only after Word lays the document out |
+| Report | Self-contained HTML, side by side only: base left, other right, changes tinted | Decided 2026-12-07, over an inline redline view and over writing a redline `.docx`. docdif never writes a document |
+| JSON style | camelCase fields and the shared status words (`same`, `changed`, `onlyBase`, `onlyOther`, `moved`) | One vocabulary across the maintainer's tools |
+| Fixtures | Synthetic documents assembled from hand-written XML parts, plus Word-saved documents with invented content made by a COM script | Hand-written parts give exact control, including tracked-change shapes no writer library produces. Numbering and field results only come from Word |
+| Confidentiality | Real documents only under git-ignored `fixtures/private/`. Their contents, file names, and derived values never appear in tests, docs, or commits | Real inputs are client and audit material |
+
+## Architecture
+
+```text
+skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ──► crates/docdif
+  routing, judgment                             process contract     document rules
+```
+
+`crates/docdif` modules, planned:
+
+- **`package`, `xml`, `error`, `align`, `textdiff`** (from pptdif): the
+  bounded ZIP archive, relationships, content types, a pull parser with a
+  depth cap, sequence alignment with moves, and word-level change marks.
+- **`docx::reader`:** `document.xml`, `styles.xml`, `numbering.xml`,
+  footnotes, endnotes, headers, footers, and comments into the model,
+  resolving tracked changes into the chosen view as it reads. Content with
+  no place in the model is counted for a `not_compared` warning.
+- **`docx::model`:** an immutable `Document`.
+- **`docx::revisions`:** the tracked changes of one file, for the
+  `revisions` command and the warning.
+- **`docx::numbering`** (M3): the label Word shows for each numbered
+  paragraph.
+- **`docx::diff`:** block alignment, table and paragraph changes, result
+  types, ids, and the `compare` listing.
+- **`docx::html`:** the report's document panes, inside the shared shell.
+- **`docx::views`:** `inspect`, `text`, and `revisions` results.
+
+The CLI owns argument parsing, the envelope, text listings, exit codes,
+refusing to overwrite files, and the one place docdif starts another
+program (`word.rs` with its script): converting a rejected input.
+
+## Model
+
+- **Document:** the body as a sequence of blocks, sections, headers and
+  footers, footnotes, endnotes, comments, and the style and numbering
+  definitions.
+- **Block:** a paragraph or a table. A table cell holds blocks, so tables
+  nest.
+- **Paragraph:** style, outline level (headings), numbering (`numId`,
+  `ilvl`) and its computed label, and runs: text, tabs, breaks, fields
+  (instruction and cached result), footnote and endnote references, and
+  inline or anchored pictures (by content hash). Text boxes hang off the
+  paragraph that anchors them.
+- **Table:** grid columns, rows, and cells with spans (`gridSpan`,
+  `vMerge`).
+- **Section:** page size, orientation, margins, columns, and which header
+  and footer (default, first, even) it uses.
+- **Tracked changes resolved while reading.** Accepted: keep `w:ins` and
+  `w:moveTo`, drop `w:del` and `w:moveFrom`; a deleted paragraph mark joins
+  the paragraph to the next; an inserted or deleted table row is kept or
+  dropped. Rejected is the reverse. Formatting revisions (`w:rPrChange`,
+  `w:pPrChange`) are counted and otherwise ignored until formatting is
+  compared.
+- **Not compared (v1), named in the warning:** charts, SmartArt, OLE
+  objects, equations (their text is read, their structure is not), ink,
+  content controls' bindings, document protection, custom XML, and VBA.
+  Formatting and comments are named too until their milestones land.
+
+## Alignment
+
+1. **Blocks.** The body is one sequence of blocks. Each becomes an
+   `align::Item`:
+   - key: for a heading or numbered clause, its normalized text with a
+     leading typed label dropped (제3조, 1.1, (a)), as xldif normalizes row
+     labels;
+   - tokens: word hashes of the paragraph, or of every cell for a table;
+   - shape: paragraph or table, and the outline level.
+
+   Unique blocks anchor, similarity fills the gaps, and equal blocks out of
+   order are moves. A block that moved and was edited is paired afterwards
+   by similarity among what is left, as pptdif pairs slides.
+2. **Tables.** A paired table aligns columns, then rows, as xldif aligns a
+   sheet; cells then align their own blocks.
+3. **Inside a paragraph.** `textdiff` marks changed words. Korean text has
+   few spaces, so token boundaries are checked on real documents in M1.
+4. **Notes, headers, footers.** A footnote pairs through its reference:
+   notes whose references sit in paired paragraphs are compared in
+   reference order. Headers and footers pair by section and type.
+5. **Determinism and symmetry.** As in the siblings: fixed hashes (FNV-1a),
+   ties by index, a fixed orientation turned round when needed, so swapping
+   the files mirrors the result. Property tests hold this and "a document
+   against itself shows nothing".
+6. **`--align position`** pairs blocks by index.
+
+## Comparison
+
+- **Kinds (v1):** `paragraph` (inserted, deleted, moved), `text`, `table`,
+  `note`, `header`, `footer`, `picture`, `textbox`, `section`. Later:
+  `format`, `style`, `comment`. One vocabulary for `--kind` and the output.
+- **Text:** compared exactly after alignment; a changed paragraph carries
+  both texts and word marks.
+- **Fields:** `PAGE`, `NUMPAGES`, `TOC`, `PAGEREF`, `REF`, `SEQ`,
+  `STYLEREF`, and date fields compare by instruction; their cached text is
+  computed content. Other fields' results are content. The list is tuned on
+  Word-saved fixtures.
+- **Numbering:** a paragraph's label is shown with every change in it. A
+  label that differs only because paragraphs were inserted above is
+  computed; a changed numbering level or list is a change.
+- **Pictures:** by a hash of the image bytes.
+- **One file against itself:** `compare DOC DOC --base-revisions reject`
+  lists that file's tracked changes as a comparison, in the same report.
+- **Ids:** built from location (part, base and other block index, kind),
+  never from list order; no document text inside an id.
+- **Limits:** `--limit` caps listed changes; `omitted` counts what was cut
+  per kind.
+
+### JSON result shape (sketch)
+
+```jsonc
+{
+  "format": "docx",
+  "base": {"file": "a.docx", "paragraphs": 412, "revisions": "accept"},
+  "other": {"file": "b.docx", "paragraphs": 418, "revisions": "accept"},
+  "summary": {"text": 14, "onlyBase": 1, "onlyOther": 7, "moved": 2,
+              "table": 3, "note": 1, "computed": 31, "listed": 28},
+  "changes": [
+    {"id": "body:p41:p43:text", "kind": "text", "status": "changed",
+     "heading": ["제2장 계약의 이행", "제7조 (대금의 지급)"],
+     "base": {"paragraph": 41, "label": "②", "text": "..."},
+     "other": {"paragraph": 43, "label": "②", "text": "..."}},
+    {"id": "body:t3:t3:r4c2", "kind": "table", "status": "changed",
+     "base": {"table": 3, "row": 4, "column": 2, "text": "1,234"},
+     "other": {"table": 3, "row": 4, "column": 2, "text": "1,243"}}
+  ]
+}
+```
+
+## Commands
+
+- `docdif inspect DOC`: counts of paragraphs, tables, sections, notes,
+  pictures, comments, and tracked changes, the styles in use, and reader
+  warnings. It prints no document text.
+- `docdif text DOC [--heading TEXT] [--paragraph N[-M]]`: paragraphs with
+  their index, label, and heading path.
+- `docdif revisions DOC`: the file's tracked changes with kind, author,
+  date, and text.
+- `docdif compare BASE OTHER [--format json|text|html] [-o FILE]
+  [--kind KIND,...] [--limit N] [--all] [--revisions accept|reject]
+  [--base-revisions ...] [--other-revisions ...]
+  [--align content|position] [--force]`. HTML requires `-o`; it never
+  overwrites an input.
+
+## Process contract
+
+The siblings' contract version 1: one newline-terminated stdout document
+(the envelope `{ok, command, result, warnings, error, metadata}`, or plain
+text for help, `--version`, and `--format text`), stderr empty, exit 0/1/2,
+and the same error codes, with `word_failed` for the converter and
+`format_mismatch` for two inputs of different formats. `metadata` is
+`{tool: "docdif", version, contract}`. Update checks follow pptdif's
+("Update checks" in its PLAN.md), from the first release.
+
+## HTML report
+
+- **Layout:** a top bar with counts and warnings, previous and next
+  difference with the position ("3 / 16"), and a "changes only" toggle; an
+  outline of headings with a change count on each; and two columns, base
+  left and other right. Labels are Korean.
+- **Rows:** paired blocks share a row, so each paragraph sits beside its
+  counterpart. An inserted or deleted block has a hatched gap opposite it.
+  A moved block is marked on both sides and links to its counterpart. Runs
+  of unchanged blocks fold, and open on click or from the outline.
+- **Text:** drawn from the model, not laid out as pages: heading levels,
+  numbering labels, indents, bold, italic, and underline as written.
+  Changed words are marked on both sides.
+- **Tables:** drawn as grids with spans; changed cells are tinted, inserted
+  and deleted rows and columns marked as in xldif's report.
+- **Notes, headers, footers, page setup:** listed after the body, each
+  change with both values.
+- **Keys:** `n`/`j` and `p`/`k` step through differences, working under a
+  Korean IME (xldif `ceba979`).
+- **One pairing:** the report draws the pairing the comparison made and
+  fetches nothing.
+
+## Milestones
+
+Each milestone ends with `python scripts/check.py` green: fmt, clippy
+pedantic, tests, and a CLI smoke run.
+
+- **M0 Scaffold and survey.**
+  - Survey existing tools and record the result under "Build or reuse".
+  - `git init`, the workspace, the copied modules with their origin,
+    `AGENTS.md`, `ARCHITECTURE.md`, `README.md`, `TODO.md`, `.gitignore`
+    covering `fixtures/private/`, `scripts/check.py`, and CI.
+  - The fixture builder (XML parts into a minimal document) and a Word COM
+    script that saves invented documents for `fixtures/word/`.
+- **M1 Reader, alignment, and body text.**
+  - Paragraphs and tables, tracked changes in both views, `inspect`,
+    `text`, `revisions`, and `compare` over the body, JSON and
+    `--format text`.
+  - Done when: text parity with python-docx on every fixture and the
+    private corpus; accepted and rejected text agree with Word's own
+    (accept or reject all on a copy, through COM); fixtures with inserted,
+    deleted, moved, and moved-and-edited paragraphs and table rows give
+    exactly the expected alignment; self-compare shows nothing; swapping
+    mirrors.
+- **M2 The rest of the content.**
+  - Footnotes, endnotes, headers, footers, text boxes, pictures, fields
+    with computed results counted apart, and sections.
+  - Done when: a variant fixture for each kind gives exactly the expected
+    changes, and a private-corpus smoke run passes printing counts only.
+- **M3 Numbering.**
+  - Computed labels (abstract numbering, level overrides, restarts,
+    numbering through styles, Korean number formats), heading paths, and
+    renumbering counted as computed.
+  - Done when: labels agree with Word's `ListFormat.ListString` on the
+    Word-saved fixtures and the private corpus.
+- **M4 HTML report.**
+  - Done when: reports for the fixtures are checked in a browser
+    (navigation, folding, tables, a long contract's responsiveness), and a
+    structure test asserts no external URLs.
+- **M5 Skill and release.**
+  - The `docdif` agent skill with evals, the Windows x64 release workflow,
+    and update checks.
+- **After v1, in this order unless real use says otherwise:** formatting
+  through the style chain (opt-in, as xldif's `--formats`), comments, a
+  redline `.docx` produced by Word, then PDF.
+
+## Risks to watch
+
+- **Split and merged paragraphs.** One paragraph cut in two reads as a
+  change plus an insertion. Decide in M1 whether a pairing of one to two is
+  needed.
+- **Boilerplate clauses.** Contracts repeat near-identical paragraphs
+  (definitions, signature blocks); they must not pair across clauses.
+- **Typed labels.** Korean contracts often type 제3조 by hand. Renumbering
+  is then a real text edit on every later clause; dropping the label from
+  the alignment key keeps the pairing, and reporting those edits apart is
+  an open question.
+- **Numbering correctness.** The largest correctness risk, as inheritance
+  was for pptdif. Prove each rule on Word-saved files.
+- **Tracked-change shapes.** Deleted paragraph marks, moves, revisions
+  inside tables, and revisions nested in fields.
+- **Long documents.** Thousands of blocks: alignment caps and the report's
+  DOM size.
+- **Word automation.** Protected View, modal dialogs, a document already
+  open. Each failure is `word_failed` with a hint, never a hang.
+
+## Unverified facts
+
+A file-format fact counts as verified only after it is observed in a
+Word-saved file:
+
+- how Word writes a deleted paragraph mark, and a move (`moveFrom`,
+  `moveTo`, and their range marks);
+- complex fields (`fldChar` begin, separate, end) against `fldSimple`, and
+  where the cached result of a table of contents sits;
+- text boxes inside markup-compatibility blocks, read from the first
+  choice only;
+- numbering reached through a paragraph style, level overrides, and the
+  Korean `numFmt` values Word writes;
+- which header and footer a section inherits when it names none;
+- Strict Open XML namespaces in a Word-saved document;
+- that Simple Markup is the view Word opens a tracked document in on the
+  maintainer's installations.
