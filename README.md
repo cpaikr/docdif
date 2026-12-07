@@ -8,9 +8,11 @@ its side-by-side HTML report. Word (`.docx`, `.docm`) comes first, then
 PDF, HWP, and HWPX. Its results never depend on Word; Word is used only
 to convert inputs the reader rejects, such as `.doc`, where it is installed.
 
-**Status:** M1 is done: the body of a Word document (paragraphs, tables,
-tracked changes) is read and compared. Footnotes, headers, footers, and
-pictures are counted but not yet compared (M2). See [PLAN.md](PLAN.md).
+**Status:** M2 is done: the body of a Word document (paragraphs, tables,
+tracked changes), its footnotes and endnotes, headers and footers, text
+boxes, pictures, and sections are read and compared, and results Word
+recomputes (page numbers, tables of contents, cross-references, dates)
+are counted apart. Numbering labels are next (M3). See [PLAN.md](PLAN.md).
 
 ## Commands
 
@@ -19,14 +21,16 @@ unless `--format text` asks for a plain listing; `docdif <command> --help`
 has the details and examples.
 
 - `docdif inspect DOC`: counts of paragraphs, headings, tables, sections,
-  notes, comments, pictures, and tracked changes, and the styles in use.
-  No document text.
+  headers, footers, notes, comments, pictures, text boxes, fields, and
+  tracked changes, and the styles in use. No document text.
 - `docdif text DOC [--heading TEXT] [--paragraph N[-M]]`: the body's
-  blocks with index, style, and the headings above them.
+  blocks with index, style, the headings above them, and their pictures
+  and text boxes.
 - `docdif revisions DOC`: the document's tracked changes with kind,
   author, date, text, and place.
-- `docdif compare BASE OTHER`: what changed between two bodies. Options:
-  `--kind paragraph,text,table`, `--limit N` (default 500; 0 for all),
+- `docdif compare BASE OTHER`: what changed between two documents, with
+  differences only in computed field results counted as `computed`.
+  Options: `--kind paragraph,text,table,note,header,footer,picture,textbox,section`, `--limit N` (default 500; 0 for all),
   `--all` (every block pair), `--revisions accept|reject` (default
   accept), `--base-revisions`/`--other-revisions`, `--align
   content|position`, and `-o FILE [--force]`.

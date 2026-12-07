@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use docdif_fixtures::{RawDocument, basic, notes, paragraph, table, tracked};
+use docdif_fixtures::{Content, RawDocument, basic, content, notes, paragraph, table, tracked};
 use serde_json::{Value, json};
 
 struct Run {
@@ -203,7 +203,7 @@ fn bad_arguments_to_a_command_exit_2_and_point_to_its_help() {
     for args in [
         vec!["compare", doc.as_str()],
         vec!["text", doc.as_str(), "--format", "html"],
-        vec!["compare", doc.as_str(), doc.as_str(), "--kind", "picture"],
+        vec!["compare", doc.as_str(), doc.as_str(), "--kind", "comment"],
         vec!["compare", doc.as_str(), doc.as_str(), "--limit", "-1"],
         vec!["inspect"],
     ] {
@@ -266,10 +266,17 @@ fn inspect_warns_about_tracked_changes_and_what_is_not_compared() {
     let text = docdif(["inspect", &doc, "--format", "text"]);
     assert!(listing(&text).contains("warning tracked_changes: "), "{}", text.stdout);
 
+    // Notes, headers, and footers are compared now; comments are not.
     let doc = write(&dir, "notes.docx", &notes().to_bytes());
     let env = success(&docdif(["inspect", &doc]), "inspect");
     assert_eq!(env["result"]["footnotes"], 1);
+    assert_eq!((env["result"]["headers"].as_u64(), env["result"]["footers"].as_u64()), (Some(1), Some(1)));
+    assert!(warning_codes(&env).is_empty(), "{env}");
+    let comment = r#"<w:comment w:id="0" w:author="Reviewer"><w:p><w:r><w:t>Check.</w:t></w:r></w:p></w:comment>"#;
+    let doc = write(&dir, "comments.docx", &RawDocument::new(&paragraph("Body")).comments(comment).to_bytes());
+    let env = success(&docdif(["inspect", &doc]), "inspect");
     assert_eq!(warning_codes(&env), ["not_compared"]);
+    assert!(env["warnings"][0]["message"].as_str().unwrap().contains("comments (1)"), "{env}");
 }
 
 // --- text ---
@@ -748,4 +755,142 @@ fn output_never_replaces_a_compared_document() {
     ]);
     failure(&run, "compare", 1, "output_exists");
     assert_eq!(std::fs::read(&other).unwrap(), before);
+}
+
+// --- M2 kinds ---
+
+/// The content fixture and a variant with a changed footnote, header,
+/// picture, text box, and second section, and a recomputed date.
+fn content_pair(dir: &Path) -> (String, String) {
+    let changed = Content {
+        footnote: "Fees include tax.".into(),
+        header: "Bindery services agreement".into(),
+        picture: [40, 40, 200],
+        text_box: "Courier route: south gate".into(),
+        date: "8 December 2026".into(),
+        landscape: true,
+        ..Content::default()
+    };
+    (
+        write(dir, "base.docx", &content(&Content::default()).to_bytes()),
+        write(dir, "other.docx", &content(&changed).to_bytes()),
+    )
+}
+
+#[test]
+fn compare_lists_notes_headers_pictures_text_boxes_and_sections() {
+    let dir = scratch("compare_content");
+    let (base, other) = content_pair(&dir);
+    let env = success(&docdif(["compare", &base, &other]), "compare");
+    let r = &env["result"];
+    assert_eq!(r["summary"]["changes"], json!({"header": 1, "note": 1, "picture": 1, "section": 1, "textbox": 1}));
+    // The recomputed date is counted, not listed.
+    assert_eq!(r["summary"]["computed"], 1);
+    let ids: Vec<&str> = r["changes"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "body:p3:p3:i1-1",
+            "body:p4:p4:x1-1",
+            "note:f1:f1:note",
+            "header:s1.default:s1.default:header",
+            "section:s2:s2:section"
+        ]
+    );
+    let note = &r["changes"][2];
+    assert_eq!(note["base"], json!({"paragraph": 2, "footnote": 1, "text": "Fees exclude tax."}));
+    let header = &r["changes"][3];
+    assert_eq!(header["other"], json!({"section": 1, "type": "default", "text": "Bindery services agreement"}));
+    assert!(r["changes"][0]["other"]["image"].as_str().unwrap().starts_with("fnv1a64:"));
+
+    // --kind takes the new kinds; the rest are counted as omitted.
+    let only = success(&docdif(["compare", &base, &other, "--kind", "note,header"]), "compare");
+    let kinds: Vec<&str> =
+        only["result"]["changes"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["note", "header"]);
+    assert_eq!(only["result"]["omitted"], json!({"picture": 1, "section": 1, "textbox": 1}));
+    for kind in ["footer", "picture", "textbox", "section"] {
+        success(&docdif(["compare", &base, &other, "--kind", kind]), "compare");
+    }
+
+    let text = docdif(["compare", &base, &other, "--format", "text"]);
+    let text = listing(&text);
+    assert!(text.lines().next().unwrap().ends_with("; 5 change(s) listed; 1 computed"), "{text}");
+    for line in [
+        "picture   changed   p3i1 -> p3i1  [Bindery service agreement]",
+        "textbox   changed   p4x1 -> p4x1  [Bindery service agreement]",
+        "note      changed   f1@p2 -> f1@p2  [Bindery service agreement]",
+        "header    changed   s1.default -> s1.default",
+        "section   changed   s2 -> s2",
+        "  + Courier route: south gate",
+    ] {
+        assert!(text.lines().any(|l| l == line), "no {line:?} in {text}");
+    }
+}
+
+#[test]
+fn inspect_and_text_show_what_hangs_off_paragraphs() {
+    let dir = scratch("inspect_content");
+    let (base, _) = content_pair(&dir);
+    let env = success(&docdif(["inspect", &base]), "inspect");
+    let r = &env["result"];
+    for (key, n) in [
+        ("sections", 2),
+        ("headers", 2),
+        ("footers", 1),
+        ("footnotes", 1),
+        ("endnotes", 1),
+        ("pictures", 1),
+        ("textBoxes", 1),
+        ("fields", 3),
+        ("computedFields", 2),
+    ] {
+        assert_eq!(r[key], n, "{key}");
+    }
+    assert_eq!(env["warnings"], json!([]));
+
+    let text = docdif(["text", &base, "--format", "text"]);
+    let text = listing(&text);
+    assert!(
+        text.contains(
+            "p3    [Normal] Each repaired volume is photographed. 
+      [1 picture]
+"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "p4    [Normal] The courier's route is in the box.
+      [text box] Courier route: north gate
+"
+        ),
+        "{text}"
+    );
+    let json = success(&docdif(["text", &base]), "text");
+    let blocks = json["result"]["blocks"].as_array().unwrap();
+    assert_eq!(blocks[2]["pictures"], 1);
+    assert_eq!(blocks[3]["textBoxes"], json!(["Courier route: north gate"]));
+}
+
+#[test]
+fn hostile_nesting_up_to_the_parsers_limit_still_gives_one_envelope() {
+    let dir = scratch("hostile_nesting");
+    // Just inside the parser's nesting limit: text boxes in text boxes,
+    // and content controls in content controls.
+    let mut boxes = paragraph("core");
+    for _ in 0..62 {
+        boxes = format!("<w:p><w:r><w:drawing><w:txbxContent>{boxes}</w:txbxContent></w:drawing></w:r></w:p>");
+    }
+    let mut controls = paragraph("core");
+    for _ in 0..125 {
+        controls = format!("<w:sdt><w:sdtContent>{controls}</w:sdtContent></w:sdt>");
+    }
+    for (name, blocks) in [("boxes.docx", boxes), ("controls.docx", controls)] {
+        let path = write(&dir, name, &RawDocument::new(&blocks).to_bytes());
+        let run = docdif(["compare", &path, &path]);
+        let env = envelope(&run);
+        assert_eq!(run.code, 0, "{name}: {}", run.stdout);
+        assert_eq!(env["result"]["summary"]["changes"], json!({}), "{name}");
+    }
 }

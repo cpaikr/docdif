@@ -21,10 +21,12 @@ Output:
 docdif reads .docx and .docm files (and their templates) as saved; it
 needs no Word. A file with tracked changes is read with all of them
 accepted (--revisions reject reads the original text), and a
-tracked_changes warning says so. In this version only the body's
-paragraphs and tables are compared; a not_compared warning names what else
-a file holds (notes, headers and footers, pictures, text boxes, comments).
-Formatting is not compared.";
+tracked_changes warning says so. compare covers the body's paragraphs and
+tables, footnotes and endnotes, headers and footers, pictures, text boxes,
+and page setup. Page numbers, tables of contents, cross-references, and
+dates Word recomputes are counted apart as computed. A not_compared
+warning names what else a file holds (comments, charts, SmartArt, embedded
+objects, other shapes). Formatting is not compared.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,6 +59,18 @@ pub enum Kind {
     Text,
     /// A table inserted, deleted, or moved, or its rows, columns, and cells.
     Table,
+    /// A footnote or endnote inserted, deleted, or changed.
+    Note,
+    /// A header inserted, deleted, or changed.
+    Header,
+    /// A footer inserted, deleted, or changed.
+    Footer,
+    /// A picture inserted, deleted, or replaced.
+    Picture,
+    /// A text box inserted, deleted, or changed.
+    Textbox,
+    /// A section's page setup, or a section inserted or deleted.
+    Section,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -79,8 +93,9 @@ pub enum Align {
 pub enum Command {
     /// Document structure without its text.
     ///
-    /// Counts of paragraphs, headings, tables, sections, notes, comments,
-    /// pictures, and tracked changes, and the paragraph styles in use.
+    /// Counts of paragraphs, headings, tables, sections, headers and
+    /// footers, notes, comments, pictures, text boxes, fields, and tracked
+    /// changes, and the paragraph styles in use.
     #[command(after_help = "\
 Examples:
   docdif inspect contract.docx
@@ -106,7 +121,9 @@ Examples:
 
 Paragraphs and tables are numbered separately, from 1, in the view read
 (--revisions). Tabs are \\t and line breaks \\n. Field results (page
-numbers, cross-references) show the text Word saved.")]
+numbers, cross-references) show the text Word saved. A paragraph's text
+boxes are listed apart from its text (textBoxes), and its pictures are
+counted (pictures).")]
     Text {
         /// The document (.docx or .docm).
         doc: PathBuf,
@@ -134,7 +151,10 @@ Examples:
 Kinds: insert, delete, moveFrom, moveTo, paragraphInsert and
 paragraphDelete (a paragraph mark), rowInsert, rowDelete, and format
 (changed formatting). paragraph counts the body's paragraphs as written,
-every change shown; table, row, and column likewise.")]
+every change shown; table, row, and column likewise. A change in a note,
+header, or footer is at that note (footnote or endnote, by its order in
+the file) or at the first section naming that header or footer; one in a
+text box is at the paragraph anchoring it.")]
     Revisions {
         /// The document (.docx or .docm).
         doc: PathBuf,
@@ -142,10 +162,11 @@ every change shown; table, row, and column likewise.")]
         #[arg(long, value_enum, default_value_t = Format::Json)]
         format: Format,
     },
-    /// What changed between two documents' bodies.
+    /// What changed between two documents.
     ///
     /// Paragraphs and tables pair by content, so an inserted or moved clause
-    /// is one change.
+    /// is one change; notes, headers, footers, pictures, text boxes, and
+    /// page setup are compared too.
     #[command(after_help = "\
 Examples:
   docdif compare v1.docx v2.docx
@@ -156,15 +177,22 @@ Examples:
 Reading the result:
   Each change has a stable id, a kind, a status (changed, onlyBase,
   onlyOther, moved), the headings above it, and base and other sides with
-  the paragraph, or the table, row, and column (1-based), and the text.
-  Kinds: paragraph (inserted, deleted, moved), text (a paired paragraph's
-  text, with the changed words as UTF-16 ranges in marks; marks are left
-  out when the texts share too little to mark), and table (a
-  table inserted, deleted, or moved, or a row, column, or cell). Blank
-  paragraphs are not compared. summary counts block pairs by status and
-  every change by kind; listed and omitted say what --kind and --limit
-  left out. Comparing a file with itself under --base-revisions reject
-  lists its tracked changes as differences.")]
+  where it is (1-based) and the text. Kinds: paragraph (inserted, deleted,
+  moved), text (a paired paragraph's text, with the changed words as
+  UTF-16 ranges in marks; marks are left out when the texts share too
+  little to mark), table (a table inserted, deleted, or moved, or a row,
+  column, or cell), note (a footnote or endnote, paired through the
+  paragraphs referencing it), header and footer (by section and type:
+  default, first, even), picture (by image: its bytes' hash, or a linked
+  picture's target), textbox (paired through its anchoring paragraph),
+  and section (page size, orientation, margins, columns). Blank paragraphs
+  are not compared. Field results Word recomputes (PAGE, NUMPAGES, TOC,
+  PAGEREF, REF, SEQ, STYLEREF, and dates) compare by the field's code: a
+  difference only in such a result is counted in summary.computed, not
+  listed. summary counts body block pairs by status and every change by
+  kind; listed and omitted say what --kind and --limit left out. Comparing
+  a file with itself under --base-revisions reject lists its tracked
+  changes as differences.")]
     Compare {
         /// The earlier document (left side).
         base: PathBuf,

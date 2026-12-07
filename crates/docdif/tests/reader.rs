@@ -2,9 +2,14 @@
 //! changes in both views.
 
 use docdif::ErrorCode;
-use docdif::docx::model::{Block, Document, Location, RevisionKind, View};
+use docdif::docx::model::{
+    Block, Document, HeaderType, Image, Location, NoteKind, NoteRef, RevisionKind, Slots, View, all_paragraphs,
+};
 use docdif::docx::read_bytes;
-use docdif_fixtures::{RawDocument, paragraph, styled, table};
+use docdif_fixtures::{
+    HeaderType as Slot, RawDocument, field_runs, notes_xml, paragraph, picture_run, png, run, styled, table,
+    text_box_run,
+};
 
 const BY: &str = r#"w:id="1" w:author="Reviewer" w:date="2026-01-05T09:00:00Z""#;
 
@@ -30,7 +35,7 @@ fn the_basic_fixture_reads_as_paragraphs_headings_and_a_table() {
     assert_eq!(table.texts(), [["Item", "Fee"], ["Rebinding", "120"], ["Cleaning", "40"]]);
     assert_eq!(doc.style_name(doc.paragraphs().nth(1).unwrap()), Some("Normal"));
     assert!(doc.revisions.is_empty());
-    assert_eq!(doc.sections, 1);
+    assert_eq!(doc.sections.len(), 1);
 }
 
 #[test]
@@ -179,29 +184,224 @@ fn outline_levels_come_from_the_paragraph_or_its_style_chain() {
 }
 
 #[test]
-fn objects_are_counted_and_their_text_is_not_read() {
-    let body = concat!(
-        r#"<w:p><w:r><w:t>see </w:t></w:r><w:r><w:drawing><wp:inline xmlns:wp="x"><a:graphic xmlns:a="y"><a:graphicData><pic:pic xmlns:pic="z"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
-        r#"<w:r><mc:AlternateContent xmlns:mc="m"><mc:Choice Requires="wps"><w:drawing><wps:txbx xmlns:wps="w"><w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice>"#,
-        r#"<mc:Fallback><w:pict><v:textbox xmlns:v="v"><w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#,
-        r#"<w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+fn pictures_and_text_boxes_hang_off_their_paragraph_and_other_objects_are_counted() {
+    let chart = r#"<w:r><w:drawing><wp:inline><a:graphic><a:graphicData><c:chart xmlns:c="c" r:id="rIdC"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
+    let line = r#"<w:r><w:pict><v:line from="0,0" to="10,10"/></w:pict></w:r>"#;
+    let body = format!(
+        "<w:p>{}{}{}{}{chart}{line}</w:p>",
+        run("see "),
+        picture_run("rIdImg1"),
+        text_box_run("boxed"),
+        r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#,
     );
-    let doc = read(&RawDocument::new(body).footnotes(r#"<w:footnote w:id="1"><w:p/></w:footnote>"#), View::Accept);
+    let doc = RawDocument::new(&body).footnotes(&notes_xml("footnote", &[("1", "A note.")])).image(
+        "document.xml",
+        "rIdImg1",
+        "image1.png",
+        &png([1, 2, 3]),
+    );
+    let doc = read(&doc, View::Accept);
+    // A text box's text is not its paragraph's.
     assert_eq!(texts(&doc), ["see "]);
-    assert_eq!(doc.pictures, 1);
-    assert_eq!(doc.footnotes, 1);
-    let names: Vec<&str> = doc.not_compared.iter().map(|(n, _)| *n).collect();
-    assert_eq!(names, ["footnotes", "pictures", "text boxes"]);
+    let p = doc.paragraphs().next().unwrap();
+    assert_eq!(p.pictures.len(), 1);
+    assert!(matches!(p.pictures[0], Image::Embedded(_)));
+    // The text box is read from the choice alone, not again from the
+    // fallback.
+    assert_eq!(p.text_boxes.len(), 1);
+    assert_eq!(all_paragraphs(&p.text_boxes[0].blocks).iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["boxed"]);
+    assert_eq!(p.notes, [NoteRef { kind: NoteKind::Footnote, id: "1".to_owned() }]);
+    assert_eq!((doc.body_pictures(), doc.body_text_boxes()), (1, 1));
+    assert_eq!(doc.not_compared, [("charts", 1), ("shapes", 1)]);
     let warnings = doc.warnings("a.docx");
     assert_eq!(warnings[0].code, "not_compared");
-    assert!(warnings[0].message.contains("text boxes (1)"), "{}", warnings[0].message);
+    assert_eq!(warnings[0].message, "a.docx: not compared: charts (1), shapes (1)");
 }
 
 #[test]
-fn notes_headers_and_footers_are_counted() {
+fn a_picture_is_its_image_bytes_and_a_linked_one_its_target() {
+    let body =
+        format!("<w:p>{}{}{}{}</w:p>", picture_run("a"), picture_run("b"), picture_run("c"), picture_run("gone"));
+    let doc = RawDocument::new(&body)
+        .image("document.xml", "a", "one.png", &png([9, 9, 9]))
+        .image("document.xml", "b", "one.png", &png([9, 9, 9]))
+        .linked_image("document.xml", "c", "file:///pictures/map.png");
+    let p = read(&doc, View::Accept).paragraphs().next().unwrap().clone();
+    // Two relationships to one part are one image.
+    assert_eq!(p.pictures[0], p.pictures[1]);
+    assert_eq!(p.pictures[2], Image::Linked("file:///pictures/map.png".to_owned()));
+    assert_eq!(p.pictures[3], Image::Missing);
+    assert!(p.pictures[0].id().starts_with("fnv1a64:"));
+    // A VML picture names its image with r:id.
+    let vml = r#"<w:p><w:r><w:pict><v:shape><v:imagedata r:id="a"/></v:shape></w:pict></w:r></w:p>"#;
+    let doc = RawDocument::new(vml).image("document.xml", "a", "one.png", &png([9, 9, 9]));
+    assert_eq!(read(&doc, View::Accept).paragraphs().next().unwrap().pictures, [p.pictures[0].clone()]);
+}
+
+#[test]
+fn a_text_box_with_only_a_vml_fallback_is_read_from_it() {
+    let body = concat!(
+        r#"<w:p><w:r><mc:AlternateContent><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>"#,
+        r#"<w:p><w:r><w:t>old style</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>"#,
+        r#"<w:p><w:r><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>bare VML</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"#,
+    );
+    let doc = read(&RawDocument::new(body), View::Accept);
+    let boxed: Vec<String> = doc
+        .paragraphs()
+        .flat_map(|p| &p.text_boxes)
+        .map(|t| all_paragraphs(&t.blocks).iter().map(|p| p.text.clone()).collect::<String>())
+        .collect();
+    assert_eq!(boxed, ["old style", "bare VML"]);
+}
+
+#[test]
+fn tracked_changes_in_a_text_box_follow_the_view_and_are_placed_at_its_paragraph() {
+    let inner = format!(
+        r#"<w:p><w:r><w:t xml:space="preserve">route </w:t></w:r><w:ins {BY}><w:r><w:t>north</w:t></w:r></w:ins></w:p>"#
+    );
+    let body = format!(
+        "{}<w:p><w:r><w:drawing><wp:anchor><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent>{inner}</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>",
+        paragraph("first")
+    );
+    let doc = RawDocument::new(&body);
+    let boxed = |view| {
+        let d = read(&doc, view);
+        let p = d.paragraphs().nth(1).unwrap().clone();
+        (all_paragraphs(&p.text_boxes[0].blocks)[0].text.clone(), d.revisions)
+    };
+    let (accepted, revisions) = boxed(View::Accept);
+    assert_eq!(accepted, "route north");
+    assert_eq!(boxed(View::Reject).0, "route ");
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].at, Location::Paragraph { paragraph: 2 });
+}
+
+#[test]
+fn notes_headers_and_footers_are_read_with_their_revisions_placed_there() {
     let doc = read(&docdif_fixtures::notes(), View::Accept);
-    assert_eq!((doc.footnotes, doc.endnotes), (1, 0));
-    assert!(doc.not_compared.contains(&("headers and footers", 2)));
+    assert_eq!((doc.footnotes.len(), doc.endnotes.len()), (1, 0));
+    assert_eq!(doc.footnotes[0].id, "1");
+    assert_eq!(texts_of(&doc.footnotes[0].blocks), ["Tax is charged at the rate in force on the invoice date."]);
+    assert_eq!(texts_of(&doc.headers[0].blocks), ["Harbour Library"]);
+    assert_eq!(texts_of(&doc.footers[0].blocks), ["Draft for discussion"]);
+    assert_eq!(doc.sections[0].headers, Slots { default: Some(0), ..Slots::default() });
+    assert_eq!(doc.paragraphs().next().unwrap().notes[0].id, "1");
+    assert!(doc.not_compared.is_empty());
+
+    let ins = format!(r"<w:p><w:ins {BY}><w:r><w:t>added</w:t></w:r></w:ins></w:p>");
+    let doc = RawDocument::new(r#"<w:p><w:r><w:t>body</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p>"#)
+        .footnotes(&format!(
+            r#"<w:footnote w:type="separator" w:id="0"><w:p/></w:footnote><w:footnote w:id="2">{ins}</w:footnote>"#
+        ))
+        .header(Slot::First, &ins)
+        .footer(Slot::Default, &ins);
+    let accepted = read(&doc, View::Accept);
+    assert_eq!(texts_of(&accepted.footnotes[0].blocks), ["added"]);
+    assert_eq!(texts_of(&read(&doc, View::Reject).headers[0].blocks), [""]);
+    let at: Vec<Location> = accepted.revisions.iter().map(|r| r.at).collect();
+    assert_eq!(
+        at,
+        [
+            Location::Header { section: 1, slot: HeaderType::First },
+            Location::Footer { section: 1, slot: HeaderType::Default },
+            Location::Footnote { footnote: 1 },
+        ]
+    );
+}
+
+#[test]
+fn sections_read_their_page_setup_and_headers() {
+    let first = r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:type w:val="continuous"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:num="2" w:space="425"/><w:titlePg/></w:sectPr>"#;
+    let body = format!(r"<w:p><w:pPr>{first}</w:pPr><w:r><w:t>one</w:t></w:r></w:p>{}", paragraph("two"));
+    let doc = RawDocument::new(&body)
+        .section(r#"<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>"#)
+        .header_part("rIdH1", &paragraph("Header"));
+    let doc = read(&doc, View::Accept);
+    assert_eq!(doc.sections.len(), 2);
+    let s = &doc.sections[0];
+    assert_eq!(
+        (s.page, s.landscape, s.columns, s.column_space, s.title_page),
+        (Some((11906, 16838)), false, 2, Some(425), true)
+    );
+    assert_eq!(s.margins, Some([1440, 1800, 1440, 1800, 720, 720, 0]));
+    assert_eq!(s.start.as_deref(), Some("continuous"));
+    assert_eq!(
+        s.describe(),
+        "portrait 595.3 x 841.9 pt; margins top 72, right 90, bottom 72, left 90, header 36, footer 36, gutter 0 pt; 2 columns 21.25 pt apart; different first page; starts continuous"
+    );
+    assert_eq!(doc.sections[1].describe(), "landscape 841.9 x 595.3 pt; 1 column; starts nextPage");
+    // The second section names no header and takes the first's; the
+    // first-page slot is in use only in the first section.
+    assert_eq!(doc.header_in(false, 1, HeaderType::Default), Some(0));
+    assert_eq!(doc.header_in(false, 0, HeaderType::First), None);
+    assert_eq!(doc.header_in(false, 1, HeaderType::First), None);
+    assert_eq!(doc.header_in(true, 1, HeaderType::Default), None);
+}
+
+#[test]
+fn even_page_headers_are_in_use_only_with_the_setting() {
+    let doc = RawDocument::new(&paragraph("body")).header(Slot::Even, &paragraph("Even"));
+    assert_eq!(read(&doc, View::Accept).header_in(false, 0, HeaderType::Even), None);
+    let doc = doc.settings("<w:evenAndOddHeaders/>");
+    let doc = read(&doc, View::Accept);
+    assert!(doc.even_and_odd);
+    assert_eq!(doc.header_in(false, 0, HeaderType::Even), Some(0));
+}
+
+#[test]
+fn computed_field_results_are_recorded_and_compared_by_their_instruction() {
+    let body = format!(
+        "<w:p>{}{}{}{}</w:p>",
+        run("Page "),
+        field_runs(r"PAGE \* MERGEFORMAT", "3"),
+        run(" of "),
+        r#"<w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>9</w:t></w:r></w:fldSimple>"#
+    );
+    let doc = read(&RawDocument::new(&body), View::Accept);
+    let p = doc.paragraphs().next().unwrap();
+    assert_eq!(p.text, "Page 3 of 9");
+    assert_eq!(p.computed, [5..6, 10..11]);
+    let instructions: Vec<(&str, bool, usize)> =
+        p.fields.iter().map(|f| (f.instruction.as_str(), f.computed, f.at)).collect();
+    assert_eq!(instructions, [(r"PAGE \* MERGEFORMAT", true, 5), ("NUMPAGES", true, 10)]);
+    assert_eq!(p.content(), "Page \u{FFFC}PAGE \\* MERGEFORMAT\u{FFFC} of \u{FFFC}NUMPAGES\u{FFFC}");
+
+    // Other fields' results are content; hidden bookmark names are cut to
+    // their prefix.
+    let body =
+        format!("<w:p>{}{}</w:p>", field_runs("MERGEFIELD Client", "Harbour"), field_runs(r"REF _Ref123456 \h", "2.1"));
+    let p = read(&RawDocument::new(&body), View::Accept).paragraphs().next().unwrap().clone();
+    assert_eq!(p.computed, vec![7..10]);
+    assert!(!p.fields[0].computed);
+    assert_eq!(p.fields[1].instruction, r"REF _Ref \h");
+    assert_eq!(p.content(), "Harbour\u{FFFC}REF _Ref \\h\u{FFFC}");
+}
+
+#[test]
+fn a_table_of_contents_spans_paragraphs_and_its_page_references_are_inside_it() {
+    let entry =
+        |text: &str, page: &str| format!("{}{}", run(&format!("{text}\t")), field_runs(r"PAGEREF _Toc111 \h", page));
+    let body = format!(
+        "<w:p>{}{}{}</w:p><w:p>{}</w:p><w:p>{}</w:p>{}",
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        entry("Scope", "1"),
+        "",
+        entry("Fees", "2"),
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        paragraph("After"),
+    );
+    let doc = read(&RawDocument::new(&body), View::Accept);
+    let ps: Vec<&docdif::docx::model::Paragraph> = doc.paragraphs().collect();
+    assert_eq!(ps[0].text, "Scope\t1");
+    assert_eq!(ps[0].fields.len(), 1, "PAGEREF inside the table of contents is not recorded");
+    assert_eq!(ps[0].content(), "\u{FFFC}TOC \\o \"1-3\"\u{FFFC}");
+    assert!(ps[1].is_computed_only());
+    assert!(ps[2].text.is_empty() && ps[2].is_blank());
+    assert_eq!(ps[3].content(), "After");
+}
+
+fn texts_of(blocks: &[Block]) -> Vec<String> {
+    all_paragraphs(blocks).iter().map(|p| p.text.clone()).collect()
 }
 
 #[test]
@@ -489,4 +689,171 @@ fn a_style_set_to_body_text_is_not_a_heading_whatever_its_name() {
     );
     let doc = read(&RawDocument::new(&styled("Plain2", "Not a heading")).styles(styles), View::Accept);
     assert_eq!(doc.paragraphs().next().unwrap().outline, None);
+}
+
+const BEGIN: &str = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#;
+const SEPARATE: &str = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+const END: &str = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+
+fn instr(code: &str) -> String {
+    format!(r#"<w:r><w:instrText xml:space="preserve"> {code} </w:instrText></w:r>"#)
+}
+
+/// A paragraph's text, computed ranges as `(start, end)`, and fields as
+/// `(instruction, computed)`.
+type Fields = (String, Vec<(usize, usize)>, Vec<(String, bool)>);
+
+fn fields_of(doc: &Document) -> Vec<Fields> {
+    doc.paragraphs()
+        .map(|p| {
+            let ranges = p.computed.iter().map(|r| (r.start, r.end)).collect();
+            (p.text.clone(), ranges, p.fields.iter().map(|f| (f.instruction.clone(), f.computed)).collect())
+        })
+        .collect()
+}
+
+#[test]
+fn a_field_that_never_ends_hides_and_computes_nothing_after_it() {
+    // A computed field with no end, and one with no separate or end: what
+    // follows is plain text, in the body and in a footnote.
+    for open in [format!("{BEGIN}{}{SEPARATE}{}", instr("PAGE"), run("3")), format!("{BEGIN}{}", instr("PAGE"))] {
+        let note = format!("<w:p>{open}{}</w:p>", run("note text"));
+        let body = format!(
+            r#"<w:p>{open}{}<w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p>{}{}</w:p>"#,
+            run(" later"),
+            run("Page "),
+            field_runs("PAGE", "2")
+        );
+        let doc = RawDocument::new(&body).footnotes(&format!(r#"<w:footnote w:id="1">{note}</w:footnote>"#));
+        for view in [View::Accept, View::Reject] {
+            let doc = read(&doc, view);
+            let got = fields_of(&doc);
+            assert!(got[0].0.ends_with(" later") && got[0].1.is_empty(), "{got:?}");
+            assert!(got[0].2.is_empty(), "the field that never ends is not a field: {got:?}");
+            // A complete field after it is still computed.
+            assert_eq!(got[1], ("Page 2".to_owned(), vec![(5, 6)], vec![("PAGE".to_owned(), true)]));
+            let p = all_paragraphs(&doc.footnotes[0].blocks)[0];
+            assert!(p.text.ends_with("note text") && p.computed.is_empty(), "{:?}", p.text);
+        }
+    }
+}
+
+#[test]
+fn a_field_end_dropped_in_the_view_still_ends_the_field() {
+    for (wrap, view) in [("del", View::Accept), ("ins", View::Reject)] {
+        let body = format!(
+            "<w:p>{}{BEGIN}{}{SEPARATE}{}<w:{wrap} {BY}>{END}</w:{wrap}>{}</w:p>",
+            run("Page "),
+            instr("PAGE"),
+            run("3"),
+            run(" after")
+        );
+        let doc = RawDocument::new(&body);
+        // The end is dropped in `view` and kept in the other: the field
+        // ends there in both.
+        for view in [view, if view == View::Accept { View::Reject } else { View::Accept }] {
+            let got = fields_of(&read(&doc, view));
+            assert_eq!(got, [("Page 3 after".to_owned(), vec![(5, 6)], vec![("PAGE".to_owned(), true)])], "{view:?}");
+        }
+    }
+    // A field deleted whole is gone in the accepted view and there in the
+    // rejected one.
+    let body =
+        format!("<w:p>{}<w:del {BY}>{BEGIN}{}{SEPARATE}{}{END}</w:del></w:p>", run("Page "), instr("PAGE"), run("3"));
+    let doc = RawDocument::new(&body);
+    assert_eq!(fields_of(&read(&doc, View::Accept)), [("Page ".to_owned(), vec![], vec![])]);
+    assert_eq!(
+        fields_of(&read(&doc, View::Reject)),
+        [("Page 3".to_owned(), vec![(5, 6)], vec![("PAGE".to_owned(), true)])]
+    );
+}
+
+#[test]
+fn a_field_in_another_fields_instruction_is_part_of_that_instruction() {
+    // { = { NUMPAGES } - 1 }: the inner result is not text, and the outer
+    // field holds a computed field, so it is computed.
+    let nested = |outer: &str, inner: &str, inner_result: &str, rest: &str, result: &str| {
+        format!(
+            "{BEGIN}{}{BEGIN}{}{SEPARATE}{}{END}{}{SEPARATE}{}{END}",
+            instr(outer),
+            instr(inner),
+            run(inner_result),
+            instr(rest),
+            run(result)
+        )
+    };
+    let body = format!(
+        "<w:p>{}{}</w:p><w:p>{}</w:p><w:p>{}</w:p>",
+        run("Pages: "),
+        nested("=", "NUMPAGES", "9", "- 1", "8"),
+        nested("IF", "MERGEFIELD Kind", "Gold", r#"= "Gold" "Priority" "Standard""#, "Priority"),
+        nested("HYPERLINK \\l", "REF _Ref42 \\h", "2.1", "", "see 2.1"),
+    );
+    let got = fields_of(&read(&RawDocument::new(&body), View::Accept));
+    assert_eq!(
+        got,
+        [
+            ("Pages: 8".to_owned(), vec![(7, 8)], vec![("= { NUMPAGES } - 1".to_owned(), true)]),
+            (
+                "Priority".to_owned(),
+                vec![],
+                vec![(r#"IF { MERGEFIELD Kind } = "Gold" "Priority" "Standard""#.to_owned(), false)]
+            ),
+            ("see 2.1".to_owned(), vec![(0, 7)], vec![(r"HYPERLINK \l { REF _Ref \h }".to_owned(), true)]),
+        ]
+    );
+}
+
+#[test]
+fn notes_whose_reference_is_gone_in_the_view_are_gone() {
+    let reference = |id: &str| format!(r#"<w:r><w:footnoteReference w:id="{id}"/></w:r>"#);
+    let body = format!(
+        "<w:p>{}{}<w:del {BY}>{}</w:del><w:ins {BY}>{}</w:ins></w:p>{}",
+        run("Clause."),
+        reference("1"),
+        reference("2"),
+        reference("3"),
+        table(&[&["cell"]]).replace("</w:t></w:r>", &format!("</w:t></w:r>{}", reference("4"))),
+    );
+    // Note 4 is referenced from a table cell, note 5 from note 4, note 6
+    // from nowhere.
+    let notes = format!(
+        r#"{}<w:footnote w:id="4"><w:p>{}{}</w:p></w:footnote><w:footnote w:id="5">{}</w:footnote><w:footnote w:id="6">{}</w:footnote>"#,
+        notes_xml("footnote", &[("1", "Kept."), ("2", "Deleted reference."), ("3", "Inserted reference.")]),
+        run("In a cell."),
+        reference("5"),
+        paragraph("Named by a note."),
+        paragraph("Named by none.")
+    );
+    let doc = RawDocument::new(&body).footnotes(&notes);
+    let ids = |view| read(&doc, view).footnotes.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(View::Accept), ["1", "3", "4", "5"]);
+    assert_eq!(ids(View::Reject), ["1", "2", "4", "5"]);
+}
+
+#[test]
+fn a_section_break_on_a_removed_paragraph_mark_is_gone_with_it() {
+    // Unverified in a Word-saved document (TODO.md "Verification").
+    let landscape = r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#;
+    let marked = |change: &str| {
+        format!(r"<w:p><w:pPr><w:rPr><w:{change} {BY}/></w:rPr>{landscape}</w:pPr><w:r><w:t>one </w:t></w:r></w:p>")
+    };
+    for (change, gone_in) in [("del", View::Accept), ("ins", View::Reject)] {
+        let doc = RawDocument::new(&format!("{}{}", marked(change), paragraph("two")));
+        for view in [View::Accept, View::Reject] {
+            let doc = read(&doc, view);
+            let landscape: Vec<bool> = doc.sections.iter().map(|s| s.landscape).collect();
+            // Gone: one section, the final one's; kept: the landscape one
+            // first.
+            let expected: &[bool] = if view == gone_in { &[false] } else { &[true, false] };
+            assert_eq!(landscape, expected, "{change} {view:?}");
+        }
+    }
+    // A section break in a block-level container dropped in the view.
+    let doc = RawDocument::new(&format!(
+        "<w:ins {BY}><w:p><w:pPr>{landscape}</w:pPr><w:r><w:t>added</w:t></w:r></w:p></w:ins>{}",
+        paragraph("two")
+    ));
+    assert_eq!(read(&doc, View::Accept).sections.len(), 2);
+    assert_eq!(read(&doc, View::Reject).sections.len(), 1);
 }

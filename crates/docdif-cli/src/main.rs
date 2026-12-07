@@ -63,6 +63,22 @@ fn guarded<T>(run: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// The stack a command runs on. Reading a document recurses about once per
+/// nested element, and the XML parser lets a part nest up to
+/// `xml::MAX_DEPTH` elements: deeper than the 1 MB main thread of Windows
+/// holds in a debug build (62 nested text boxes, 125 nested content
+/// controls). Sixteen times that leaves room in any build.
+const COMMAND_STACK: usize = 16 * 1024 * 1024;
+
+/// Runs `run` on a thread with [`COMMAND_STACK`]; a thread that cannot
+/// start becomes its error's message.
+fn on_command_stack<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let thread = std::thread::Builder::new().name("command".to_owned()).stack_size(COMMAND_STACK).spawn(run);
+    let handle = thread.map_err(|e| format!("cannot start the command: {e}"))?;
+    // `run` catches its own panics; a join error is one that escaped.
+    handle.join().map_err(|_| "the command stopped unexpectedly".to_owned())
+}
+
 fn main() -> ExitCode {
     capture_panics();
     // Paths stay OS strings: a document's name need not be valid Unicode.
@@ -95,7 +111,10 @@ fn main() -> ExitCode {
     };
     let name = cli.command.name();
     let pretty = cli.pretty;
-    match guarded(|| commands::run(cli.command)).unwrap_or_else(|detail| Err(Failure::internal(&detail))) {
+    match on_command_stack(move || guarded(|| commands::run(cli.command)))
+        .and_then(|result| result)
+        .unwrap_or_else(|detail| Err(Failure::internal(&detail)))
+    {
         Ok(commands::Output::Text(text)) => finish(&text, ExitCode::SUCCESS),
         Ok(commands::Output::Json { result, warnings }) => {
             finish(&Envelope::success(name, result, &warnings).render(pretty), ExitCode::SUCCESS)

@@ -16,6 +16,7 @@ index.
 
 from __future__ import annotations
 
+import io
 import json
 import posixpath
 import shutil
@@ -268,7 +269,7 @@ def word_fixture_helpers() -> None:
     """The Word fixture script's leak matcher, which runs only on Windows
     with Word: a name part must match as a whole word, a path anywhere."""
     sys.path.insert(0, str(ROOT / "scripts"))
-    from word_fixture import holds
+    from word_fixture import holds, leaks
 
     cases = [
         ('<w:rFonts w:hAnsiTheme="minorHAnsi"/>', "Han", False),
@@ -281,10 +282,17 @@ def word_fixture_helpers() -> None:
         ("C:/Users/bob/a", "C:/Users/bob", True),
     ]
     wrong = [(text, needle) for text, needle, want in cases if holds(text, needle) != want]
+    # A leak is reported by what the name is, never by the name.
+    package = io.BytesIO()
+    with zipfile.ZipFile(package, "w") as z:
+        z.writestr("word/document.xml", "<w:t>Alex Han</w:t>")
+    found = leaks("x.docx", package.getvalue(), {"Alex Han": "user name", "Han": "user name"})
+    if found != ["x.docx:word/document.xml holds the user name"]:
+        wrong.append(("leak report", repr(found)))
     if wrong:
         fail(f"word fixture leak matcher: wrong on {wrong}")
     else:
-        print(f"ok   word fixture leak matcher ({len(cases)} cases)")
+        print(f"ok   word fixture leak matcher ({len(cases) + 1} cases)")
 
 
 def main() -> int:

@@ -38,6 +38,12 @@ const fn kind_of(kind: Kind) -> diff::Kind {
         Kind::Paragraph => diff::Kind::Paragraph,
         Kind::Text => diff::Kind::Text,
         Kind::Table => diff::Kind::Table,
+        Kind::Note => diff::Kind::Note,
+        Kind::Header => diff::Kind::Header,
+        Kind::Footer => diff::Kind::Footer,
+        Kind::Picture => diff::Kind::Picture,
+        Kind::Textbox => diff::Kind::Textbox,
+        Kind::Section => diff::Kind::Section,
     }
 }
 
