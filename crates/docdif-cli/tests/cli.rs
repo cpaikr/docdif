@@ -1,8 +1,12 @@
 //! The CLI as an external process: the process contract.
 
+use std::ffi::OsStr;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::Value;
+use docdif_fixtures::{RawDocument, basic, notes, paragraph, table, tracked};
+use serde_json::{Value, json};
 
 struct Run {
     code: i32,
@@ -10,7 +14,11 @@ struct Run {
     stderr: String,
 }
 
-fn docdif<const N: usize>(args: [&str; N]) -> Run {
+fn docdif<I, S>(args: I) -> Run
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let out = Command::new(env!("CARGO_BIN_EXE_docdif")).args(args).output().unwrap();
     Run {
         code: out.status.code().unwrap(),
@@ -31,9 +39,113 @@ fn envelope(run: &Run) -> Value {
     env
 }
 
+/// A successful envelope for `command`: exit 0, no error.
+fn success(run: &Run, command: &str) -> Value {
+    let env = envelope(run);
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(env["command"], command);
+    assert!(env["error"].is_null());
+    assert!(env["warnings"].is_array());
+    env
+}
+
+/// A failed envelope: exit `code`, `error.code` `error`, and no result.
+fn failure(run: &Run, command: &str, code: i32, error: &str) -> Value {
+    let env = envelope(run);
+    assert_eq!(run.code, code, "{}", run.stdout);
+    assert_eq!(env["command"], command);
+    assert_eq!(env["error"]["code"], error, "{}", run.stdout);
+    assert!(env["error"]["message"].as_str().is_some_and(|m| !m.is_empty()));
+    assert!(env["result"].is_null());
+    env
+}
+
+/// A `--format text` listing: exit 0, plain text, newline-terminated.
+fn listing(run: &Run) -> &str {
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
+    assert!(run.stdout.ends_with('\n') && !run.stdout.starts_with('{'), "{}", run.stdout);
+    &run.stdout
+}
+
+fn warning_codes(env: &Value) -> Vec<&str> {
+    env["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect()
+}
+
+/// An empty directory for one test's files.
+fn scratch(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli").join(test);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// A ZIP holding the four members of an Office package whose main part has
+/// `content_type`.
+fn office_package(content_type: &str) -> Vec<u8> {
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006";
+    let members = [
+        (
+            "[Content_Types].xml",
+            format!(
+                r#"<?xml version="1.0"?><Types xmlns="{PKG}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/main/part.xml" ContentType="{content_type}"/></Types>"#
+            ),
+        ),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{PKG}/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="main/part.xml"/></Relationships>"#
+            ),
+        ),
+        ("main/part.xml", r#"<?xml version="1.0"?><root/>"#.to_owned()),
+    ];
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in members {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Two invented documents with one change of each kind: a reworded clause,
+/// a changed fee, a deleted clause, and an inserted one.
+fn revised_pair(dir: &Path) -> (String, String) {
+    let base = [
+        paragraph("The courier collects parcels every morning."),
+        paragraph("Deliveries reach the depot before noon on weekdays."),
+        table(&[&["Route", "Stops"], &["North", "12"], &["South", "9"]]),
+        paragraph("Lost parcels are reported to the dispatch office."),
+    ]
+    .concat();
+    let other = [
+        paragraph("Refrigerated goods travel in the blue van only."),
+        paragraph("The courier collects parcels every morning."),
+        paragraph("Deliveries reach the depot before two o'clock on weekdays."),
+        table(&[&["Route", "Stops"], &["North", "14"], &["South", "9"]]),
+    ]
+    .concat();
+    (
+        write(dir, "base.docx", &RawDocument::new(&base).to_bytes()),
+        write(dir, "other.docx", &RawDocument::new(&other).to_bytes()),
+    )
+}
+
+fn total(counts: &Value) -> u64 {
+    counts.as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum()
+}
+
+// --- M0: the envelope and invocation ---
+
 #[test]
 fn bare_docdif_prints_help() {
-    let bare = docdif([]);
+    let bare = docdif::<_, &str>([]);
     let help = docdif(["--help"]);
     assert_eq!(bare.code, 0);
     assert!(bare.stderr.is_empty());
@@ -55,7 +167,7 @@ fn version_command_is_an_envelope() {
     assert_eq!(run.code, 0);
     assert_eq!(env["command"], "version");
     assert_eq!(env["result"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(env["warnings"], serde_json::json!([]));
+    assert_eq!(env["warnings"], json!([]));
     assert!(env["error"].is_null());
 }
 
@@ -82,4 +194,479 @@ fn pretty_indents_failures_too() {
     let run = docdif(["version", "--pretty", "--nope"]);
     assert_eq!(run.code, 2);
     assert!(run.stdout.starts_with("{\n  "), "{}", run.stdout);
+}
+
+#[test]
+fn bad_arguments_to_a_command_exit_2_and_point_to_its_help() {
+    let dir = scratch("bad_arguments");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    for args in [
+        vec!["compare", doc.as_str()],
+        vec!["text", doc.as_str(), "--format", "html"],
+        vec!["compare", doc.as_str(), doc.as_str(), "--kind", "picture"],
+        vec!["compare", doc.as_str(), doc.as_str(), "--limit", "-1"],
+        vec!["inspect"],
+    ] {
+        let command = args[0];
+        let env = failure(&docdif(&args), command, 2, "invalid_invocation");
+        assert_eq!(env["error"]["hint"], format!("run `docdif {command} --help` for options and examples"), "{args:?}");
+    }
+}
+
+#[test]
+fn every_help_is_plain_text_with_examples() {
+    for command in ["inspect", "text", "revisions", "compare", "version"] {
+        for args in [vec![command, "--help"], vec!["help", command]] {
+            let run = docdif(&args);
+            assert_eq!(run.code, 0, "{args:?}");
+            assert!(run.stderr.is_empty());
+            assert!(run.stdout.contains(&format!("Usage: docdif {command}")), "{}", run.stdout);
+            assert!(run.stdout.contains("Examples:\n"), "{}", run.stdout);
+        }
+    }
+}
+
+// --- inspect ---
+
+#[test]
+fn inspect_counts_structure_without_text() {
+    let dir = scratch("inspect");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let env = success(&docdif(["inspect", &doc]), "inspect");
+    let r = &env["result"];
+    assert_eq!(r["file"], "basic.docx");
+    assert_eq!(r["format"], "docx");
+    assert_eq!(r["revisions"], "accept");
+    assert_eq!((r["paragraphs"].as_u64(), r["headings"].as_u64(), r["tables"].as_u64()), (Some(8), Some(4), Some(1)));
+    assert_eq!(r["trackedChanges"], 0);
+    assert!(r["styles"].as_array().unwrap().iter().any(|s| s["name"] == "heading 2" && s["paragraphs"] == 3));
+    assert_eq!(env["warnings"], json!([]));
+    assert!(!env.to_string().contains("Lantern Bindery"), "inspect prints no document text");
+
+    let text = docdif(["inspect", &doc, "--format", "text"]);
+    let text = listing(&text);
+    assert!(text.lines().any(|l| l.starts_with("paragraphs") && l.ends_with(" 8")), "{text}");
+    assert!(!text.contains("Lantern Bindery"));
+}
+
+#[test]
+fn inspect_warns_about_tracked_changes_and_what_is_not_compared() {
+    let dir = scratch("inspect_warnings");
+    let doc = write(&dir, "tracked.docx", &tracked().to_bytes());
+    let accepted = success(&docdif(["inspect", &doc]), "inspect");
+    let rejected = success(&docdif(["inspect", &doc, "--revisions", "reject"]), "inspect");
+    assert_eq!(accepted["result"]["trackedChanges"], 3);
+    assert_eq!(
+        (accepted["result"]["paragraphs"].as_u64(), rejected["result"]["paragraphs"].as_u64()),
+        (Some(3), Some(4))
+    );
+    assert_eq!(rejected["result"]["revisions"], "reject");
+    assert_eq!(warning_codes(&accepted), ["tracked_changes"]);
+
+    let text = docdif(["inspect", &doc, "--format", "text"]);
+    assert!(listing(&text).contains("warning tracked_changes: "), "{}", text.stdout);
+
+    let doc = write(&dir, "notes.docx", &notes().to_bytes());
+    let env = success(&docdif(["inspect", &doc]), "inspect");
+    assert_eq!(env["result"]["footnotes"], 1);
+    assert_eq!(warning_codes(&env), ["not_compared"]);
+}
+
+// --- text ---
+
+#[test]
+fn text_lists_paragraphs_and_tables_with_their_headings() {
+    let dir = scratch("text");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let env = success(&docdif(["text", &doc]), "text");
+    let blocks = env["result"]["blocks"].as_array().unwrap();
+    assert_eq!(env["result"]["file"], "basic.docx");
+    assert_eq!(blocks.len(), 9);
+    assert_eq!(blocks[1]["paragraph"], 2);
+    assert_eq!(blocks[1]["heading"], json!(["Service agreement"]));
+    assert_eq!(blocks[1]["text"], "This agreement is between the Harbour Library and the Lantern Bindery.");
+    assert_eq!(blocks[6]["table"], 1);
+    assert_eq!(blocks[6]["rows"][1], json!(["Rebinding", "120"]));
+    assert_eq!(blocks[8]["text"], "이 계약의 기간은 서명한 날부터 1년으로 한다.");
+
+    let text = docdif(["text", &doc, "--format", "text"]);
+    let text = listing(&text);
+    assert_eq!(text.lines().count(), 11, "{text}");
+    assert!(text.contains("Rebinding | 120"), "{text}");
+}
+
+#[test]
+fn text_filters_by_heading_and_paragraph() {
+    let dir = scratch("text_filters");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+
+    // Case is ignored; the heading itself and the table under it are kept.
+    let env = success(&docdif(["text", &doc, "--heading", "FEES"]), "text");
+    let blocks = env["result"]["blocks"].as_array().unwrap();
+    let ids: Vec<_> = blocks.iter().map(|b| (b["paragraph"].as_u64(), b["table"].as_u64())).collect();
+    assert_eq!(ids, [(Some(5), None), (Some(6), None), (None, Some(1))]);
+
+    let env = success(&docdif(["text", &doc, "--heading", "제3조"]), "text");
+    assert_eq!(env["result"]["blocks"].as_array().unwrap().len(), 2);
+
+    let env = success(&docdif(["text", &doc, "--heading", "no such heading"]), "text");
+    assert_eq!(env["result"]["blocks"], json!([]));
+
+    // A paragraph range leaves tables out.
+    let env = success(&docdif(["text", &doc, "--paragraph", "5-7"]), "text");
+    let paragraphs: Vec<_> =
+        env["result"]["blocks"].as_array().unwrap().iter().map(|b| b["paragraph"].clone()).collect();
+    assert_eq!(paragraphs, [json!(5), json!(6), json!(7)]);
+
+    let env = success(&docdif(["text", &doc, "--paragraph", "2"]), "text");
+    assert_eq!(env["result"]["blocks"].as_array().unwrap().len(), 1);
+
+    let env = success(&docdif(["text", &doc, "--paragraph", "99"]), "text");
+    assert_eq!(env["result"]["blocks"], json!([]));
+
+    let text = docdif(["text", &doc, "--heading", "scope", "--format", "text"]);
+    assert_eq!(listing(&text).lines().count(), 2, "{}", text.stdout);
+}
+
+#[test]
+fn a_bad_paragraph_range_is_an_invalid_argument() {
+    let dir = scratch("text_bad_range");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    for spec in ["0", "3-1", "x", "", "-3", "2-", "1-2-3"] {
+        let arg = format!("--paragraph={spec}");
+        let env = failure(&docdif(["text", &doc, &arg]), "text", 1, "invalid_argument");
+        assert!(env["error"]["hint"].as_str().unwrap().contains("--paragraph 4-9"), "{spec}");
+    }
+    // The range is checked before the file is read.
+    let missing = dir.join("missing.docx");
+    failure(
+        &docdif([OsStr::new("text"), missing.as_os_str(), OsStr::new("--paragraph=0")]),
+        "text",
+        1,
+        "invalid_argument",
+    );
+}
+
+#[test]
+fn text_reads_the_view_asked_for() {
+    let dir = scratch("text_view");
+    let doc = write(&dir, "tracked.docx", &tracked().to_bytes());
+    let accepted = success(&docdif(["text", &doc, "--paragraph", "2"]), "text");
+    let rejected = success(&docdif(["text", &doc, "--paragraph", "2", "--revisions", "reject"]), "text");
+    assert_eq!(accepted["result"]["blocks"][0]["text"], "The bindery repairs the damaged bindings.");
+    assert_eq!(rejected["result"]["blocks"][0]["text"], "The bindery repairs the bindings. Cleaning is included.");
+    assert_eq!(rejected["result"]["revisions"], "reject");
+}
+
+// --- revisions ---
+
+#[test]
+fn revisions_lists_tracked_changes_without_repeating_them_as_a_warning() {
+    let dir = scratch("revisions");
+    let doc = write(&dir, "tracked.docx", &tracked().to_bytes());
+    let env = success(&docdif(["revisions", &doc]), "revisions");
+    let r = &env["result"];
+    assert_eq!(r["file"], "tracked.docx");
+    assert_eq!(r["summary"], json!({"delete": 1, "insert": 1, "paragraphDelete": 1}));
+    let first = &r["revisions"][0];
+    assert_eq!((first["kind"].as_str(), first["author"].as_str()), (Some("insert"), Some("Reviewer")));
+    assert_eq!(first["text"], "damaged ");
+    assert_eq!(first["date"], "2026-01-05T09:00:00Z");
+    assert_eq!(r["revisions"].as_array().unwrap().len(), 3);
+    assert!(!warning_codes(&env).contains(&"tracked_changes"));
+
+    let text = docdif(["revisions", &doc, "--format", "text"]);
+    let text = listing(&text);
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(text.contains("paragraphDelete") && text.contains("\"damaged \""), "{text}");
+
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let env = success(&docdif(["revisions", &doc]), "revisions");
+    assert_eq!(env["result"]["revisions"], json!([]));
+}
+
+// --- compare ---
+
+#[test]
+fn compare_reports_each_side_and_its_changes() {
+    let dir = scratch("compare");
+    let (base, other) = revised_pair(&dir);
+    let env = success(&docdif(["compare", &base, &other]), "compare");
+    let r = &env["result"];
+    assert_eq!(r["format"], "docx");
+    assert_eq!(
+        r["base"],
+        json!({"file": "base.docx", "paragraphs": 3, "tables": 1, "revisions": "accept", "trackedChanges": 0})
+    );
+    assert_eq!(r["other"]["file"], "other.docx");
+    assert_eq!(r["fellBack"], false);
+    assert_eq!(r["omitted"], json!({}));
+    assert!(r.get("blocks").is_none(), "blocks are listed only with --all");
+    let changes = r["changes"].as_array().unwrap();
+    assert_eq!(r["listed"].as_u64(), Some(changes.len() as u64));
+    assert_eq!(total(&r["summary"]["changes"]), changes.len() as u64);
+    for kind in ["paragraph", "text", "table"] {
+        assert!(changes.iter().any(|c| c["kind"] == kind), "no {kind} change in {changes:?}");
+    }
+    let reworded = changes.iter().find(|c| c["kind"] == "text").unwrap();
+    assert_eq!(reworded["status"], "changed");
+    assert_eq!((reworded["base"]["paragraph"].as_u64(), reworded["other"]["paragraph"].as_u64()), (Some(2), Some(3)));
+    assert!(reworded["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(reworded["marks"]["base"].as_array().is_some_and(|m| !m.is_empty()));
+    assert_eq!(warning_codes(&env), Vec::<&str>::new());
+
+    let text = docdif(["compare", &base, &other, "--format", "text"]);
+    let text = listing(&text);
+    assert!(text.starts_with("blocks: "), "{text}");
+    assert!(text.contains("  - Deliveries reach the depot before noon on weekdays."), "{text}");
+    assert!(text.contains("  + Deliveries reach the depot before two o'clock on weekdays."), "{text}");
+}
+
+#[test]
+fn a_document_compared_with_itself_has_no_changes() {
+    let dir = scratch("compare_same");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let env = success(&docdif(["compare", &doc, &doc]), "compare");
+    assert_eq!(env["result"]["changes"], json!([]));
+    assert_eq!(env["result"]["listed"], 0);
+    assert_eq!(env["result"]["summary"]["blocks"]["same"], 9);
+}
+
+#[test]
+fn compare_reads_tracked_changes_as_asked() {
+    let dir = scratch("compare_revisions");
+    let doc = write(&dir, "tracked.docx", &tracked().to_bytes());
+    let run = |extra: &[&str]| {
+        let mut args = vec!["compare", doc.as_str(), doc.as_str()];
+        args.extend_from_slice(extra);
+        success(&docdif(&args), "compare")["result"].clone()
+    };
+    let sides = |r: &Value| (r["base"]["revisions"].clone(), r["other"]["revisions"].clone());
+
+    // Both sides read alike: nothing differs.
+    for extra in [&[][..], &["--revisions", "accept"], &["--revisions", "reject"]] {
+        let r = run(extra);
+        assert_eq!(r["changes"], json!([]), "{extra:?}");
+    }
+    assert_eq!(sides(&run(&["--revisions", "reject"])), (json!("reject"), json!("reject")));
+
+    // The base read as the original, the other as Word shows it: the tracked
+    // changes become differences.
+    let r = run(&["--base-revisions", "reject"]);
+    assert_eq!(sides(&r), (json!("reject"), json!("accept")));
+    assert_eq!((r["base"]["paragraphs"].as_u64(), r["other"]["paragraphs"].as_u64()), (Some(4), Some(3)));
+    assert_eq!(r["summary"]["changes"], json!({"paragraph": 1, "text": 2}));
+    let deleted = r["changes"].as_array().unwrap().iter().find(|c| c["kind"] == "paragraph").unwrap();
+    assert_eq!(deleted["status"], "onlyBase");
+
+    // An override wins over --revisions, on either side.
+    let r = run(&["--revisions", "reject", "--other-revisions", "accept"]);
+    assert_eq!(sides(&r), (json!("reject"), json!("accept")));
+    assert_eq!(r["summary"]["changes"], json!({"paragraph": 1, "text": 2}));
+    let r = run(&["--revisions", "reject", "--base-revisions", "accept"]);
+    assert_eq!(sides(&r), (json!("accept"), json!("reject")));
+    let inserted = r["changes"].as_array().unwrap().iter().find(|c| c["kind"] == "paragraph").unwrap();
+    assert_eq!(inserted["status"], "onlyOther");
+}
+
+#[test]
+fn compare_warns_once_per_side_with_tracked_changes() {
+    let dir = scratch("compare_warnings");
+    let base = write(&dir, "basic.docx", &basic().to_bytes());
+    let other = write(&dir, "tracked.docx", &tracked().to_bytes());
+    let env = success(&docdif(["compare", &base, &other]), "compare");
+    assert_eq!(warning_codes(&env), ["tracked_changes"]);
+    assert!(env["warnings"][0]["message"].as_str().unwrap().contains("tracked.docx"));
+    let text = docdif(["compare", &base, &other, "--format", "text"]);
+    assert!(listing(&text).trim_end().ends_with("read with all of them accepted"), "{}", text.stdout);
+}
+
+#[test]
+fn kind_and_limit_say_what_they_left_out() {
+    let dir = scratch("compare_kind_limit");
+    let (base, other) = revised_pair(&dir);
+    let compare = |extra: &[&str]| {
+        let mut args = vec!["compare", base.as_str(), other.as_str()];
+        args.extend_from_slice(extra);
+        success(&docdif(&args), "compare")["result"].clone()
+    };
+    let full = compare(&[]);
+    let counts = full["summary"]["changes"].clone();
+    let all = total(&counts);
+    assert!(all >= 3, "{counts}");
+    let kinds = |r: &Value| -> Vec<String> {
+        r["changes"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_owned()).collect()
+    };
+
+    // --kind keeps only the kinds named; the summary still counts every change.
+    let r = compare(&["--kind", "text"]);
+    assert!(kinds(&r).iter().all(|k| k == "text") && !kinds(&r).is_empty());
+    assert_eq!(r["summary"]["changes"], counts);
+    assert_eq!(r["listed"].as_u64().unwrap() + total(&r["omitted"]), all);
+    assert!(r["omitted"].get("text").is_none(), "{}", r["omitted"]);
+    assert_eq!(r["omitted"]["table"], counts["table"]);
+
+    let r = compare(&["--kind", "paragraph,table"]);
+    assert!(kinds(&r).iter().all(|k| k == "paragraph" || k == "table"));
+    assert_eq!(r["omitted"], json!({"text": counts["text"]}));
+    let r = compare(&["--kind", "paragraph", "--kind", "table"]);
+    assert_eq!(r["omitted"], json!({"text": counts["text"]}));
+
+    // --limit cuts the list; 0 lists every change.
+    let r = compare(&["--limit", "1"]);
+    assert_eq!(r["listed"], 1);
+    assert_eq!(r["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(total(&r["omitted"]), all - 1);
+    assert_eq!(compare(&["--limit", "0"])["listed"].as_u64(), Some(all));
+
+    let text = docdif(["compare", &base, &other, "--limit", "1", "--format", "text"]);
+    assert!(listing(&text).lines().any(|l| l.starts_with("omitted: ")), "{}", text.stdout);
+}
+
+#[test]
+fn all_lists_every_block_pair() {
+    let dir = scratch("compare_all");
+    let (base, other) = revised_pair(&dir);
+    let env = success(&docdif(["compare", &base, &other, "--all", "--kind", "text"]), "compare");
+    let r = &env["result"];
+    let blocks = r["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len() as u64, total(&r["summary"]["blocks"]));
+    assert!(blocks.iter().any(|b| b["status"] == "same"), "unchanged pairs are listed too");
+    assert!(blocks.iter().any(|b| b["status"] == "changed"));
+}
+
+#[test]
+fn align_position_pairs_blocks_by_index() {
+    let dir = scratch("compare_align");
+    let base = write(&dir, "base.docx", &RawDocument::new(&[paragraph("One."), paragraph("Two.")].concat()).to_bytes());
+    let other = write(
+        &dir,
+        "other.docx",
+        &RawDocument::new(&[paragraph("Zero."), paragraph("One."), paragraph("Two.")].concat()).to_bytes(),
+    );
+    let content = success(&docdif(["compare", &base, &other]), "compare");
+    assert_eq!(content["result"]["summary"]["blocks"]["same"], 2);
+    let position = success(&docdif(["compare", &base, &other, "--align", "position"]), "compare");
+    assert_eq!(position["result"]["summary"]["blocks"]["same"], 0);
+}
+
+// --- failures ---
+
+#[test]
+fn a_missing_file_is_file_not_found() {
+    let dir = scratch("missing");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let missing = dir.join("missing.docx").to_str().unwrap().to_owned();
+    for args in [
+        vec!["inspect", missing.as_str()],
+        vec!["text", missing.as_str()],
+        vec!["revisions", missing.as_str()],
+        vec!["compare", doc.as_str(), missing.as_str()],
+        vec!["compare", missing.as_str(), doc.as_str()],
+    ] {
+        failure(&docdif(&args), args[0], 1, "file_not_found");
+    }
+    failure(&docdif(["inspect", dir.to_str().unwrap()]), "inspect", 1, "file_not_found");
+}
+
+#[test]
+fn a_file_that_is_not_a_zip_is_an_invalid_archive() {
+    let dir = scratch("not_zip");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let junk = write(&dir, "junk.docx", b"plain text, not a package");
+    failure(&docdif(["inspect", &junk]), "inspect", 1, "invalid_archive");
+    failure(&docdif(["compare", &doc, &junk]), "compare", 1, "invalid_archive");
+}
+
+#[test]
+fn other_office_packages_and_legacy_files_are_unsupported() {
+    let dir = scratch("unsupported");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let pptx = write(
+        &dir,
+        "deck.pptx",
+        &office_package("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
+    );
+    let xlsx = write(
+        &dir,
+        "book.xlsx",
+        &office_package("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+    );
+    let ole = write(&dir, "legacy.doc", &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0]);
+    for (file, says) in [(&pptx, "PowerPoint"), (&xlsx, "Excel"), (&ole, "legacy")] {
+        let env = failure(&docdif(["inspect", file]), "inspect", 1, "unsupported_format");
+        assert!(env["error"]["message"].as_str().unwrap().contains(says), "{}", env["error"]);
+        // Another Office package is not a format docdif compares, so it is
+        // refused as unsupported rather than as a mismatch.
+        failure(&docdif(["compare", &doc, file]), "compare", 1, "unsupported_format");
+    }
+}
+
+#[test]
+fn two_formats_are_a_format_mismatch() {
+    let dir = scratch("mismatch");
+    let doc = write(&dir, "basic.docx", &basic().to_bytes());
+    let pdf = write(&dir, "scan.pdf", b"%PDF-1.7\n%invented\n");
+    let env = failure(&docdif(["compare", &doc, &pdf]), "compare", 1, "format_mismatch");
+    assert!(env["error"]["message"].as_str().unwrap().contains("pdf"));
+    failure(&docdif(["compare", &pdf, &doc]), "compare", 1, "format_mismatch");
+    // A PDF alone, or two PDFs, is a format docdif does not read yet.
+    failure(&docdif(["inspect", &pdf]), "inspect", 1, "unsupported_format");
+    failure(&docdif(["compare", &pdf, &pdf]), "compare", 1, "unsupported_format");
+}
+
+// --- compare -o ---
+
+#[test]
+fn output_writes_the_result_and_prints_a_summary() {
+    let dir = scratch("output");
+    let (base, other) = revised_pair(&dir);
+    let out = dir.join("result.json");
+    let out_arg = out.to_str().unwrap();
+    let env = success(&docdif(["compare", &base, &other, "-o", out_arg]), "compare");
+    let summary = &env["result"];
+    assert_eq!(summary["output"], out_arg);
+    assert!(summary["summary"]["changes"].is_object());
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(written["summary"], summary["summary"]);
+    assert_eq!(written["listed"], summary["listed"]);
+    assert_eq!(written["base"]["file"], "base.docx");
+
+    // An existing file is kept unless --force.
+    std::fs::write(&out, "keep me").unwrap();
+    failure(&docdif(["compare", &base, &other, "--output", out_arg]), "compare", 1, "output_exists");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "keep me");
+    let env = success(&docdif(["compare", &base, &other, "-o", out_arg, "--force", "--format", "text"]), "compare");
+    assert_eq!(env["result"]["output"], out_arg);
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(written.starts_with("blocks: ") && written.ends_with('\n'), "{written}");
+}
+
+#[test]
+fn output_never_replaces_a_compared_document() {
+    let dir = scratch("output_input");
+    let (base, other) = revised_pair(&dir);
+    let before = std::fs::read(&other).unwrap();
+    for target in [&base, &other] {
+        for force in [false, true] {
+            let mut args = vec!["compare", base.as_str(), other.as_str(), "-o", target.as_str()];
+            if force {
+                args.push("--force");
+            }
+            let env = failure(&docdif(&args), "compare", 1, "output_exists");
+            assert!(env["error"]["message"].as_str().unwrap().contains("compared document"), "{env}");
+        }
+    }
+    // The same file by another spelling is still the input.
+    let respelled = dir.join(".").join("other.docx");
+    let run = docdif([
+        OsStr::new("compare"),
+        OsStr::new(&base),
+        OsStr::new(&other),
+        OsStr::new("-o"),
+        respelled.as_os_str(),
+        OsStr::new("--force"),
+    ]);
+    failure(&run, "compare", 1, "output_exists");
+    assert_eq!(std::fs::read(&other).unwrap(), before);
 }

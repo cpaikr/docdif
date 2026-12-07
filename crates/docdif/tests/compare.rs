@@ -1,0 +1,549 @@
+//! The body comparison on synthetic documents: paragraphs inserted,
+//! deleted, edited, moved, and moved and edited; table rows, columns, and
+//! cells; typed labels; boilerplate; tracked-change views; and the
+//! self-compare and mirror properties.
+
+use docdif::docx::diff::{Change, CompareOptions, Comparison, Kind, Place, Status, StatusCounts, compare};
+use docdif::docx::model::{Document, View};
+use docdif::docx::read_bytes;
+use docdif_fixtures::{RawDocument, paragraph, styled, table, with_headings};
+use std::fmt::Write as _;
+
+use proptest::prelude::*;
+
+fn read(doc: &RawDocument, view: View) -> Document {
+    read_bytes(doc.to_bytes(), view).unwrap()
+}
+
+fn body(blocks: &[String]) -> Document {
+    read(&with_headings(&blocks.concat()), View::Accept)
+}
+
+fn paragraphs(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|t| paragraph(t)).collect()
+}
+
+fn run(base: &Document, other: &Document) -> Comparison {
+    compare(base, other, &CompareOptions::default())
+}
+
+/// Where a place is, as `p3` or `t1r2c3`.
+fn at(place: Option<&Place>) -> Option<String> {
+    place.map(|p| {
+        let part = |prefix: &str, n: Option<usize>| n.map(|n| format!("{prefix}{n}")).unwrap_or_default();
+        [part("p", p.paragraph), part("t", p.table), part("r", p.row), part("c", p.column)].concat()
+    })
+}
+
+type Row = (String, Kind, Status, Option<String>, Option<String>);
+
+/// Each change as its id, kind, status, and the two places.
+fn rows(c: &Comparison) -> Vec<Row> {
+    c.changes.iter().map(|c| (c.id.clone(), c.kind, c.status, at(c.base.as_ref()), at(c.other.as_ref()))).collect()
+}
+
+fn row(id: &str, kind: Kind, status: Status, base: Option<&str>, other: Option<&str>) -> Row {
+    (id.to_owned(), kind, status, base.map(str::to_owned), other.map(str::to_owned))
+}
+
+/// The marked parts of a change's two texts.
+fn marked(c: &Change) -> (Vec<String>, Vec<String>) {
+    let cut = |text: &str, runs: &[(u32, u32)]| -> Vec<String> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        runs.iter().map(|(s, e)| String::from_utf16(&units[*s as usize..*e as usize]).unwrap()).collect()
+    };
+    let marks = c.marks.as_ref().expect("a changed text carries marks");
+    (cut(&c.base.as_ref().unwrap().text, &marks.base), cut(&c.other.as_ref().unwrap().text, &marks.other))
+}
+
+fn counts(same: usize, changed: usize, only_base: usize, only_other: usize, moved: usize) -> StatusCounts {
+    StatusCounts { same, changed, only_base, only_other, moved }
+}
+
+const CLAUSES: [&str; 10] = [
+    "The library lends its reference volumes to the bindery for repair.",
+    "Each volume travels in a padded crate sealed by the courier.",
+    "The bindery records the condition of every spine on arrival.",
+    "Loose pages are reattached with archival paste and linen thread.",
+    "Gilt lettering is restored only with the curator's written consent.",
+    "Repaired volumes are photographed before they leave the workshop.",
+    "The bindery invoices the library at the end of every quarter.",
+    "Disputes about workmanship go first to the head conservator.",
+    "Either party may end this agreement with ninety days of notice.",
+    "This agreement is governed by the laws of the harbour district.",
+];
+
+#[test]
+fn paragraphs_inserted_deleted_edited_moved_and_moved_and_edited() {
+    let c = CLAUSES;
+    let base = body(&paragraphs(&c));
+    let edited = "The bindery invoices the library at the end of every month.";
+    let moved_edited = "Loose pages are reattached with archival paste and cotton thread.";
+    let inserted = "A spare key to the workshop is held by the night porter.";
+    // Base:  1 2 3 4 5 6 7 8 9 10
+    // Other: 1 3 + 6 7' 8 9 2 10 4'  (5 deleted)
+    let other = body(&paragraphs(&[c[0], c[2], inserted, c[5], edited, c[7], c[8], c[1], c[9], moved_edited]));
+
+    let result = run(&base, &other);
+    assert_eq!(
+        rows(&result),
+        [
+            row("body:p5:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p5"), None),
+            row("body:-:p3:paragraph", Kind::Paragraph, Status::OnlyOther, None, Some("p3")),
+            row("body:p7:p5:text", Kind::Text, Status::Changed, Some("p7"), Some("p5")),
+            row("body:p2:p8:paragraph", Kind::Paragraph, Status::Moved, Some("p2"), Some("p8")),
+            row("body:p4:p10:paragraph", Kind::Paragraph, Status::Moved, Some("p4"), Some("p10")),
+            row("body:p4:p10:text", Kind::Text, Status::Changed, Some("p4"), Some("p10")),
+        ]
+    );
+    assert_eq!(marked(&result.changes[2]), (vec!["quarter".to_owned()], vec!["month".to_owned()]));
+    assert_eq!(marked(&result.changes[5]), (vec!["linen".to_owned()], vec!["cotton".to_owned()]));
+    assert_eq!(result.summary.blocks, counts(6, 1, 1, 1, 2));
+    assert!(!result.fell_back);
+}
+
+#[test]
+fn a_heading_path_locates_each_change() {
+    let base = body(&[styled("Heading1", "Agreement"), styled("Heading2", "Article 1 (Loans)"), paragraph(CLAUSES[0])]);
+    let other = body(&[
+        styled("Heading1", "Agreement"),
+        styled("Heading2", "Article 1 (Loans)"),
+        paragraph("The library lends its rare volumes to the bindery for repair."),
+    ]);
+    let result = run(&base, &other);
+    assert_eq!(rows(&result), [row("body:p3:p3:text", Kind::Text, Status::Changed, Some("p3"), Some("p3"))]);
+    assert_eq!(result.changes[0].heading, ["Agreement", "Article 1 (Loans)"]);
+}
+
+// Tables. Every table test puts the table between two paragraphs, so the
+// table is the body's first table and its third block.
+
+const FEES: [[&str; 3]; 5] = [
+    ["Item", "Fee", "Unit"],
+    ["Rebinding", "120", "volume"],
+    ["Cleaning", "40", "shelf"],
+    ["Repair", "75", "page"],
+    ["Boxing", "30", "box"],
+];
+
+fn table_doc(rows: &[Vec<&str>]) -> Document {
+    let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+    body(&[paragraph(CLAUSES[0]), table(&rows), paragraph(CLAUSES[1])])
+}
+
+fn fees() -> Vec<Vec<&'static str>> {
+    FEES.iter().map(|r| r.to_vec()).collect()
+}
+
+#[test]
+fn a_table_row_inserted() {
+    let mut other = fees();
+    other.insert(3, vec!["Sewing", "90", "volume"]);
+    let result = run(&table_doc(&fees()), &table_doc(&other));
+    assert_eq!(rows(&result), [row("body:t1:t1:r-4", Kind::Table, Status::OnlyOther, None, Some("t1r4"))]);
+    assert_eq!(result.changes[0].other.as_ref().unwrap().text, "Sewing | 90 | volume");
+    assert_eq!(result.summary.blocks, counts(2, 1, 0, 0, 0));
+}
+
+#[test]
+fn a_table_row_deleted() {
+    let mut other = fees();
+    other.remove(2);
+    let result = run(&table_doc(&fees()), &table_doc(&other));
+    assert_eq!(rows(&result), [row("body:t1:t1:r3-", Kind::Table, Status::OnlyBase, Some("t1r3"), None)]);
+}
+
+#[test]
+fn a_table_column_inserted() {
+    let hours = ["Hours", "3", "1", "2", "1"];
+    let other: Vec<Vec<&str>> = fees().into_iter().zip(hours).map(|(r, h)| vec![r[0], h, r[1], r[2]]).collect();
+    let result = run(&table_doc(&fees()), &table_doc(&other));
+    assert_eq!(rows(&result), [row("body:t1:t1:c-2", Kind::Table, Status::OnlyOther, None, Some("t1c2"))]);
+    assert_eq!(result.changes[0].other.as_ref().unwrap().text, "Hours");
+}
+
+#[test]
+fn a_table_cell_edited() {
+    let mut other = fees();
+    other[3][1] = "80";
+    let result = run(&table_doc(&fees()), &table_doc(&other));
+    assert_eq!(
+        rows(&result),
+        [row("body:t1:t1:r4-4c2-2", Kind::Table, Status::Changed, Some("t1r4c2"), Some("t1r4c2"))]
+    );
+    let place = |p: &Option<Place>| p.as_ref().unwrap().text.clone();
+    assert_eq!((place(&result.changes[0].base), place(&result.changes[0].other)), ("75".to_owned(), "80".to_owned()));
+}
+
+#[test]
+fn a_table_row_moved() {
+    let mut other = fees();
+    let cleaning = other.remove(2);
+    other.push(cleaning);
+    let result = run(&table_doc(&fees()), &table_doc(&other));
+    assert_eq!(rows(&result), [row("body:t1:t1:r3-5", Kind::Table, Status::Moved, Some("t1r3"), Some("t1r5"))]);
+}
+
+#[test]
+fn a_table_and_a_paragraph_moved_past_each_other() {
+    let rows_: Vec<&[&str]> = FEES.iter().map(<[&str; 3]>::as_slice).collect();
+    let base = body(&[paragraph(CLAUSES[0]), table(&rows_), paragraph(CLAUSES[1]), paragraph(CLAUSES[2])]);
+    let other = body(&[paragraph(CLAUSES[0]), paragraph(CLAUSES[1]), paragraph(CLAUSES[2]), table(&rows_)]);
+    let result = run(&base, &other);
+    assert_eq!(rows(&result), [row("body:t1:t1:table", Kind::Table, Status::Moved, Some("t1"), Some("t1"))]);
+}
+
+// Typed labels: an article inserted renumbers every later one by hand.
+
+#[test]
+fn renumbered_korean_articles_still_pair() {
+    let base = body(&[
+        styled("Heading2", "제1조 (목적)"),
+        paragraph("이 계약은 도서관과 제본소 사이의 수선 업무를 정한다."),
+        styled("Heading2", "제2조 (기간)"),
+        paragraph("계약 기간은 서명한 날부터 일 년으로 한다."),
+        styled("Heading2", "제3조 (해지)"),
+        paragraph("어느 당사자든 구십 일 전에 알리고 계약을 끝낼 수 있다."),
+    ]);
+    let other = body(&[
+        styled("Heading2", "제1조 (목적)"),
+        paragraph("이 계약은 도서관과 제본소 사이의 수선 업무를 정한다."),
+        styled("Heading2", "제2조 (정의)"),
+        paragraph("수선이란 표지와 책등을 원래 상태로 되돌리는 일을 말한다."),
+        styled("Heading2", "제3조 (기간)"),
+        paragraph("계약 기간은 서명한 날부터 일 년으로 한다."),
+        styled("Heading2", "제4조 (해지)"),
+        paragraph("어느 당사자든 구십 일 전에 알리고 계약을 끝낼 수 있다."),
+    ]);
+    let result = run(&base, &other);
+    assert_eq!(
+        rows(&result),
+        [
+            row("body:-:p3:paragraph", Kind::Paragraph, Status::OnlyOther, None, Some("p3")),
+            row("body:-:p4:paragraph", Kind::Paragraph, Status::OnlyOther, None, Some("p4")),
+            row("body:p3:p5:text", Kind::Text, Status::Changed, Some("p3"), Some("p5")),
+            row("body:p5:p7:text", Kind::Text, Status::Changed, Some("p5"), Some("p7")),
+        ]
+    );
+    // A short heading that changed in its number has too little in common
+    // to mark word by word; its two texts are reported whole.
+    let texts = |c: &Change| (c.base.as_ref().unwrap().text.clone(), c.other.as_ref().unwrap().text.clone());
+    assert_eq!(texts(&result.changes[2]), ("제2조 (기간)".to_owned(), "제3조 (기간)".to_owned()));
+}
+
+#[test]
+fn renumbered_decimal_clauses_still_pair() {
+    let base = body(&[
+        styled("Heading2", "1.1 Collection"),
+        paragraph(CLAUSES[1]),
+        styled("Heading2", "1.2 Inspection"),
+        paragraph(CLAUSES[2]),
+        styled("Heading2", "1.3 Invoicing"),
+        paragraph(CLAUSES[6]),
+    ]);
+    // 1.1 deleted with its clause; the rest move up a number.
+    let other = body(&[
+        styled("Heading2", "1.1 Inspection"),
+        paragraph(CLAUSES[2]),
+        styled("Heading2", "1.2 Invoicing"),
+        paragraph(CLAUSES[6]),
+    ]);
+    let result = run(&base, &other);
+    assert_eq!(
+        rows(&result),
+        [
+            row("body:p1:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p1"), None),
+            row("body:p2:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p2"), None),
+            row("body:p3:p1:text", Kind::Text, Status::Changed, Some("p3"), Some("p1")),
+            row("body:p5:p3:text", Kind::Text, Status::Changed, Some("p5"), Some("p3")),
+        ]
+    );
+}
+
+// Boilerplate: every article ends in a near-identical notice clause.
+
+fn notice(days: &str) -> String {
+    paragraph(&format!("The bindery shall give the library written notice of any delay within {days} days."))
+}
+
+#[test]
+fn boilerplate_does_not_pair_across_articles() {
+    let base = body(&[
+        styled("Heading2", "Article 1 (Collection)"),
+        paragraph(CLAUSES[1]),
+        notice("ten"),
+        styled("Heading2", "Article 2 (Inspection)"),
+        paragraph(CLAUSES[2]),
+        notice("twenty"),
+        styled("Heading2", "Article 3 (Repair)"),
+        paragraph(CLAUSES[3]),
+        notice("thirty"),
+        styled("Heading2", "Article 4 (Return)"),
+        paragraph(CLAUSES[5]),
+    ]);
+    // Articles 2 and 3 lose their notice clause; article 4 gains one.
+    let other = body(&[
+        styled("Heading2", "Article 1 (Collection)"),
+        paragraph(CLAUSES[1]),
+        notice("ten"),
+        styled("Heading2", "Article 2 (Inspection)"),
+        paragraph(CLAUSES[2]),
+        styled("Heading2", "Article 3 (Repair)"),
+        paragraph(CLAUSES[3]),
+        styled("Heading2", "Article 4 (Return)"),
+        paragraph(CLAUSES[5]),
+        notice("forty"),
+    ]);
+    let result = run(&base, &other);
+    assert_eq!(
+        rows(&result),
+        [
+            row("body:p6:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p6"), None),
+            row("body:p9:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p9"), None),
+            row("body:-:p10:paragraph", Kind::Paragraph, Status::OnlyOther, None, Some("p10")),
+        ]
+    );
+}
+
+#[test]
+fn boilerplate_edited_in_place_pairs_within_its_article() {
+    let base = body(&[
+        styled("Heading2", "Article 1 (Collection)"),
+        notice("ten"),
+        styled("Heading2", "Article 2 (Inspection)"),
+        notice("twenty"),
+        styled("Heading2", "Article 3 (Repair)"),
+        notice("thirty"),
+    ]);
+    let other = body(&[
+        styled("Heading2", "Article 1 (Collection)"),
+        notice("ten"),
+        styled("Heading2", "Article 2 (Inspection)"),
+        notice("fifteen"),
+        styled("Heading2", "Article 3 (Repair)"),
+        notice("thirty"),
+    ]);
+    let result = run(&base, &other);
+    assert_eq!(rows(&result), [row("body:p4:p4:text", Kind::Text, Status::Changed, Some("p4"), Some("p4"))]);
+}
+
+// Tracked changes: the same file read in its two views.
+
+#[test]
+fn rejected_against_accepted_view_shows_the_tracked_changes() {
+    let doc = docdif_fixtures::tracked();
+    let (rejected, accepted) = (read(&doc, View::Reject), read(&doc, View::Accept));
+    let result = run(&rejected, &accepted);
+    assert_eq!(
+        rows(&result),
+        [
+            row("body:p2:p2:text", Kind::Text, Status::Changed, Some("p2"), Some("p2")),
+            row("body:p3:p3:text", Kind::Text, Status::Changed, Some("p3"), Some("p3")),
+            row("body:p4:-:paragraph", Kind::Paragraph, Status::OnlyBase, Some("p4"), None),
+        ]
+    );
+    let texts = |c: &Change| (c.base.as_ref().unwrap().text.clone(), c.other.as_ref().unwrap().text.clone());
+    assert_eq!(
+        texts(&result.changes[0]),
+        (
+            "The bindery repairs the bindings. Cleaning is included.".to_owned(),
+            "The bindery repairs the damaged bindings.".to_owned()
+        )
+    );
+    assert_eq!(
+        texts(&result.changes[1]),
+        ("Fees are due within thirty days".to_owned(), "Fees are due within thirty days of each invoice.".to_owned())
+    );
+    // Each view against itself shows nothing.
+    assert!(run(&rejected, &rejected).changes.is_empty());
+    assert!(run(&accepted, &accepted).changes.is_empty());
+}
+
+#[test]
+fn a_tracked_row_insertion_is_a_row_only_the_accepted_view_has() {
+    let by = r#"w:id="1" w:author="Reviewer" w:date="2026-01-05T09:00:00Z""#;
+    let cells =
+        |texts: &[&str]| -> String { texts.iter().map(|t| ["<w:tc>", &paragraph(t), "</w:tc>"].concat()).collect() };
+    let xml = format!(
+        r#"{}<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}</w:tr><w:tr><w:trPr><w:ins {by}/></w:trPr>{}</w:tr><w:tr>{}</w:tr></w:tbl>"#,
+        paragraph(CLAUSES[0]),
+        cells(&["Item", "Fee"]),
+        cells(&["Sewing", "90"]),
+        cells(&["Cleaning", "40"]),
+    );
+    let doc = with_headings(&xml);
+    let result = run(&read(&doc, View::Reject), &read(&doc, View::Accept));
+    assert_eq!(rows(&result), [row("body:t1:t1:r-2", Kind::Table, Status::OnlyOther, None, Some("t1r2"))]);
+}
+
+// Properties.
+
+const WORDS: [&str; 12] =
+    ["library", "bindery", "volume", "spine", "repair", "notice", "fee", "days", "shelf", "paste", "thread", "crate"];
+
+#[derive(Debug, Clone)]
+enum Gen {
+    Paragraph(Vec<usize>),
+    Heading(Vec<usize>),
+    Table(Vec<Vec<Vec<usize>>>),
+}
+
+fn words(ws: &[usize]) -> String {
+    ws.iter().map(|&w| WORDS[w % WORDS.len()]).collect::<Vec<_>>().join(" ")
+}
+
+fn xml(blocks: &[Gen]) -> String {
+    blocks
+        .iter()
+        .map(|b| match b {
+            Gen::Paragraph(ws) => paragraph(&words(ws)),
+            Gen::Heading(ws) => styled("Heading2", &format!("{} {}", ws.len(), words(ws))),
+            Gen::Table(rows) => {
+                let texts: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| words(c)).collect()).collect();
+                let refs: Vec<Vec<&str>> = texts.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+                let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+                table(&slices)
+            }
+        })
+        .collect()
+}
+
+fn gen_words() -> impl Strategy<Value = Vec<usize>> {
+    prop::collection::vec(0..WORDS.len(), 1..7)
+}
+
+fn gen_block() -> impl Strategy<Value = Gen> {
+    prop_oneof![
+        6 => gen_words().prop_map(Gen::Paragraph),
+        2 => gen_words().prop_map(Gen::Heading),
+        1 => (1..4usize, 1..5usize).prop_flat_map(|(cols, rows)| {
+            prop::collection::vec(prop::collection::vec(gen_words(), cols), rows).prop_map(Gen::Table)
+        }),
+    ]
+}
+
+/// An edit to a generated document: delete, insert, change a word, or move
+/// a block, at positions taken modulo the length.
+#[derive(Debug, Clone)]
+enum Edit {
+    Delete(usize),
+    Insert(usize, Gen),
+    Word(usize, usize, usize),
+    Move(usize, usize),
+}
+
+fn gen_edit() -> impl Strategy<Value = Edit> {
+    prop_oneof![
+        any::<usize>().prop_map(Edit::Delete),
+        (any::<usize>(), gen_block()).prop_map(|(at, b)| Edit::Insert(at, b)),
+        (any::<usize>(), any::<usize>(), 0..WORDS.len()).prop_map(|(at, k, w)| Edit::Word(at, k, w)),
+        (any::<usize>(), any::<usize>()).prop_map(|(from, to)| Edit::Move(from, to)),
+    ]
+}
+
+fn apply(blocks: &[Gen], edits: &[Edit]) -> Vec<Gen> {
+    let mut out = blocks.to_vec();
+    for edit in edits {
+        let n = out.len();
+        match edit {
+            Edit::Delete(at) if n > 0 => {
+                out.remove(at % n);
+            }
+            Edit::Insert(at, b) => out.insert(at % (n + 1), b.clone()),
+            Edit::Word(at, k, w) if n > 0 => match &mut out[at % n] {
+                Gen::Paragraph(ws) | Gen::Heading(ws) => {
+                    let len = ws.len();
+                    ws[k % len] = *w;
+                }
+                Gen::Table(rows) => {
+                    let cells: Vec<&mut Vec<usize>> = rows.iter_mut().flatten().collect();
+                    let len = cells.len();
+                    if let Some(cell) = cells.into_iter().nth(k % len) {
+                        cell[0] = *w;
+                    }
+                }
+            },
+            Edit::Move(from, to) if n > 0 => {
+                let b = out.remove(from % n);
+                out.insert(to % n, b);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn doc(blocks: &[Gen]) -> Document {
+    read(&with_headings(&xml(blocks)), View::Accept)
+}
+
+/// A change as the mirror test compares it: id, kind, status, the base
+/// and other places, and the base and other marks.
+type Seen = (String, Kind, Status, Option<Place>, Option<Place>, Option<(Vec<(u32, u32)>, Vec<(u32, u32)>)>);
+
+fn seen(c: &Change) -> Seen {
+    let marks = c.marks.as_ref().map(|m| (m.base.clone(), m.other.clone()));
+    (c.id.clone(), c.kind, c.status, c.base.clone(), c.other.clone(), marks)
+}
+
+/// A change seen from the other side: places swapped, statuses turned,
+/// and the id's two block references and any row or column pairs
+/// swapped. The heading follows the other file, so it is left out.
+fn mirrored(c: &Change) -> Seen {
+    let status = match c.status {
+        Status::OnlyBase => Status::OnlyOther,
+        Status::OnlyOther => Status::OnlyBase,
+        s => s,
+    };
+    let parts: Vec<&str> = c.id.split(':').collect();
+    let swap = |s: &str| -> String {
+        // r1-2c3-4, r1-, c-2: each letter's two numbers change places.
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(letter) = rest.chars().next().filter(|l| *l == 'r' || *l == 'c') {
+            let body = &rest[1..];
+            let end = body.find(['r', 'c']).unwrap_or(body.len());
+            let (pair, next) = body.split_at(end);
+            let (x, y) = pair.split_once('-').expect("a row or column pair");
+            write!(out, "{letter}{y}-{x}").unwrap();
+            rest = next;
+        }
+        if rest.is_empty() { out } else { s.to_owned() }
+    };
+    let id = format!("{}:{}:{}:{}", parts[0], parts[2], parts[1], swap(parts[3]));
+    let marks = c.marks.as_ref().map(|m| (m.other.clone(), m.base.clone()));
+    (id, c.kind, status, c.other.clone(), c.base.clone(), marks)
+}
+
+fn mirror_counts(s: &StatusCounts) -> StatusCounts {
+    StatusCounts { only_base: s.only_other, only_other: s.only_base, ..s.clone() }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    #[test]
+    fn a_document_against_itself_shows_nothing(blocks in prop::collection::vec(gen_block(), 0..12)) {
+        let d = doc(&blocks);
+        let result = run(&d, &d);
+        prop_assert!(result.changes.is_empty(), "{:#?}", result.changes);
+        // Generated paragraphs are never blank, so every block pairs with itself.
+        prop_assert_eq!(result.summary.blocks.same, d.body.len());
+    }
+
+    #[test]
+    fn swapping_the_files_mirrors_the_result(
+        blocks in prop::collection::vec(gen_block(), 0..12),
+        edits in prop::collection::vec(gen_edit(), 0..5),
+    ) {
+        let (a, b) = (doc(&blocks), doc(&apply(&blocks, &edits)));
+        let (ab, ba) = (run(&a, &b), run(&b, &a));
+        prop_assert_eq!(&ba.summary.blocks, &mirror_counts(&ab.summary.blocks));
+        let mut forward: Vec<_> = ab.changes.iter().map(mirrored).collect();
+        let mut backward: Vec<Seen> = ba.changes.iter().map(seen).collect();
+        let key = |x: &Seen| x.0.clone();
+        forward.sort_by_key(key);
+        backward.sort_by_key(key);
+        prop_assert_eq!(forward, backward);
+    }
+}

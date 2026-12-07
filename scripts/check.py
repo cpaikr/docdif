@@ -4,10 +4,14 @@ executable, and the package structure of every public fixture.
 
 Usage: python scripts/check.py
 
-Standard library only. When python-docx is installed, the fixture check
-also opens each fixture with it; M1 makes python-docx required, as the
-oracle for reader parity. Output never names private documents or prints
-their contents.
+Standard library only. When python-docx is installed (CI installs it),
+the fixture check also opens each fixture with it and checks reader parity
+against it (scripts/parity.py). On Windows with Word and pywin32, tracked
+fixtures are also checked against Word's Accept All and Reject All
+(scripts/revision_parity.py). When fixtures/private/ holds documents, a
+smoke run reads and compares them. Output never names private documents
+or prints anything read from them: only counts, and a failing document's
+index.
 """
 
 from __future__ import annotations
@@ -24,6 +28,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SAVED = ROOT / "fixtures" / "word"
+PRIVATE = ROOT / "fixtures" / "private"
+SCRIPTS = ROOT / "scripts"
 DOCUMENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
     "application/vnd.ms-word.document.macroEnabled.main+xml",
@@ -125,9 +131,14 @@ def package_problems(path: Path) -> list[str]:
     return problems
 
 
-def fixtures() -> None:
+def has_docx() -> bool:
+    return subprocess.run([sys.executable, "-I", "-c", "import docx"], capture_output=True).returncode == 0
+
+
+def fixtures() -> list[Path]:
     """The synthetic fixtures and the Word-saved ones are well-formed
-    packages, and python-docx opens them when it is installed."""
+    packages, and python-docx opens them when it is installed. Returns
+    every fixture."""
     out = TARGET / "docdif-check-fixtures"
     shutil.rmtree(out, ignore_errors=True)
     proc = subprocess.run(
@@ -136,7 +147,7 @@ def fixtures() -> None:
     )
     if proc.returncode != 0:
         fail("fixtures: writing the synthetic fixtures failed")
-        return
+        return sorted(SAVED.glob("*.docx"))
     synthetic = sorted(p for p in out.iterdir() if p.suffix in {".docx", ".docm"})
     saved = sorted(SAVED.glob("*.docx"))
     if not synthetic:
@@ -145,7 +156,7 @@ def fixtures() -> None:
     for path in [*synthetic, *saved]:
         for problem in package_problems(path):
             fail(f"fixtures: {path.name}: {problem}")
-    have_docx = subprocess.run([sys.executable, "-I", "-c", "import docx"], capture_output=True).returncode == 0
+    have_docx = has_docx()
     if have_docx:
         # python-docx refuses the macro-enabled content type; .docm is read
         # by docdif alone.
@@ -156,6 +167,101 @@ def fixtures() -> None:
     if len(errors) == before:
         note = "" if have_docx else "; python-docx not installed, so not opened with it"
         print(f"ok   fixtures ({len(synthetic)} synthetic, {len(saved)} Word-saved{note})")
+    return [*synthetic, *saved]
+
+
+def oracle(script: str, label: str, docs: list[Path]) -> None:
+    """Runs an oracle script on public fixtures, so its details may be shown."""
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / script), "--show", str(EXE), *map(str, docs)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    lines = proc.stdout.strip().splitlines()
+    if proc.returncode != 0:
+        print(proc.stdout + proc.stderr, end="")
+        fail(label)
+    else:
+        summary = lines[-1].strip().split(": ", 1)[-1] if lines else ""
+        print(f"ok   {label} ({summary})")
+
+
+def parity(docs: list[Path]) -> None:
+    """Reader parity with python-docx, which CI installs."""
+    if not EXE.is_file():
+        return
+    if not has_docx():
+        print("note parity with python-docx skipped: python-docx is not installed")
+        return
+    # python-docx refuses the macro-enabled content type.
+    oracle("parity.py", "parity with python-docx", [d for d in docs if d.suffix == ".docx"])
+
+
+def has_word() -> bool:
+    """Windows with pywin32 and a registered Word."""
+    if sys.platform != "win32":
+        return False
+    probe = "import winreg, win32com.client; winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, 'Word.Application\\\\CLSID')"
+    return subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True).returncode == 0
+
+
+def revision_parity(docs: list[Path]) -> None:
+    """Accepted and rejected views against Word's own, where Word is."""
+    if not EXE.is_file():
+        return
+    if not has_word():
+        print("note revision parity with Word skipped: needs Windows, Word, and pywin32")
+        return
+    oracle("revision_parity.py", "revision parity with Word", docs)
+
+
+def run_json(args: list[str]) -> tuple[int, dict]:
+    proc = subprocess.run([str(EXE), *args], capture_output=True)
+    return proc.returncode, envelope(proc)
+
+
+def no_changes(env: dict) -> bool:
+    result = env.get("result") or {}
+    blocks = (result.get("summary") or {}).get("blocks") or {}
+    moved = sum(blocks.get(k, 0) for k in ("changed", "onlyBase", "onlyOther", "moved"))
+    return result.get("changes") == [] and moved == 0
+
+
+def private_smoke() -> None:
+    """Every private document is inspected, compared with itself (no
+    changes), and compared with the next one. Prints counts and, for a
+    failure, the document's index in sorted order: never a name, path, or
+    anything read from a document."""
+    if not PRIVATE.is_dir() or not EXE.is_file():
+        return
+    # Word's lock files (~$...) are not documents.
+    docs = sorted(p for p in PRIVATE.rglob("*.docx") if p.is_file() and not p.name.startswith("~$"))
+    if not docs:
+        return
+    passed = failed = 0
+    for i, doc in enumerate(docs):
+        nxt = docs[(i + 1) % len(docs)]
+        problems = []
+        code, env = run_json(["inspect", str(doc)])
+        if code != 0 or not env.get("ok"):
+            problems.append("inspect")
+        code, env = run_json(["compare", str(doc), str(doc)])
+        if code != 0 or not env.get("ok") or not no_changes(env):
+            problems.append("self-compare")
+        code, env = run_json(["compare", str(doc), str(nxt)])
+        if code != 0 or not env.get("ok"):
+            problems.append("compare with the next")
+        if problems:
+            failed += 1
+            fail(f"private smoke: document {i + 1}: {', '.join(problems)}")
+        else:
+            passed += 1
+    if not failed:
+        print(f"ok   private smoke ({len(docs)} documents, {passed} passed)")
+    else:
+        print(f"     private smoke: {len(docs)} documents, {passed} passed, {failed} failed")
 
 
 def word_fixture_helpers() -> None:
@@ -184,7 +290,10 @@ def word_fixture_helpers() -> None:
 def main() -> int:
     run_cargo()
     cli_smoke()
-    fixtures()
+    docs = fixtures()
+    parity(docs)
+    revision_parity(docs)
+    private_smoke()
     word_fixture_helpers()
     if errors:
         print(f"\n{len(errors)} check(s) failed")

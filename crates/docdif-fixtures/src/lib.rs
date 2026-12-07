@@ -309,6 +309,12 @@ pub fn basic() -> RawDocument {
     RawDocument::new(&blocks).styles(&basic_styles())
 }
 
+/// A document holding `blocks_xml` with the basic fixture's styles: `Normal`,
+/// and `Heading1` and `Heading2` at outline levels 0 and 1.
+pub fn with_headings(blocks_xml: &str) -> RawDocument {
+    RawDocument::new(blocks_xml).styles(&basic_styles())
+}
+
 fn basic_styles() -> String {
     let heading = |id: &str, level: u8| {
         format!(

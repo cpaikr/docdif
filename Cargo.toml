@@ -14,6 +14,7 @@ clap = { version = "4.5", features = ["derive"] }
 quick-xml = "0.42"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+same-file = "1.0"
 thiserror = "2.0"
 docdif = { path = "crates/docdif" }
 docdif-fixtures = { path = "crates/docdif-fixtures" }

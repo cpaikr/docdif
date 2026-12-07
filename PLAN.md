@@ -23,7 +23,12 @@ Status:
   reuse"); the workspace, copied modules, process contract, fixture
   builder, Word fixture script with its two Word-saved documents, docs,
   `scripts/check.py`, and CI exist.
-- Next action: M1, starting with the Word reader.
+- M1 done on 2026-12-07: the reader with both views of tracked changes,
+  body comparison, and `inspect`, `text`, `revisions`, and `compare`.
+  python-docx text parity and Word Accept All and Reject All parity pass
+  on every public fixture; the private corpus was not present, so its
+  parity and smoke runs are still to do (TODO.md).
+- Next action: M2, starting with footnotes and endnotes.
 
 ## Decisions
 

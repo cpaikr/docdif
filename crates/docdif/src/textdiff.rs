@@ -223,9 +223,23 @@ impl Marker {
         Self { left: REPORT_TABLE }
     }
 
-    /// See [`marks_within`].
+    /// A marker with `left` table cells to spend, for tests.
+    #[cfg(test)]
+    pub(crate) const fn with_budget(left: usize) -> Self {
+        Self { left }
+    }
+
+    /// See [`marks_within`]. The texts are compared in a fixed order and
+    /// the result turned round when that is not the order given: the
+    /// common subsequence breaks ties (a shared word against a shared
+    /// space) by position, so swapping the texts could otherwise keep
+    /// different tokens, or mark one way and not the other. Not in pptdif.
     pub fn marks(&mut self, base: &str, other: &str) -> Option<Marks> {
-        marks_within(base, other, &mut self.left)
+        if base <= other {
+            marks_within(base, other, &mut self.left)
+        } else {
+            marks_within(other, base, &mut self.left).map(|m| Marks { base: m.other, other: m.base })
+        }
     }
 }
 
@@ -249,6 +263,16 @@ mod tests {
     fn texts(base: &[&str], other: &[&str]) -> (Vec<String>, Vec<String>) {
         let own = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
         (own(base), own(other))
+    }
+
+    #[test]
+    fn swapping_the_texts_mirrors_the_marks() {
+        // A word and a space tie for the common subsequence between the
+        // shared start and end; the tie must not depend on the order given.
+        let (base, other) = ("fee library bindery volume", "fee shelf library volume");
+        let forward = marks(base, other);
+        let backward = marks(other, base).map(|m| Marks { base: m.other, other: m.base });
+        assert_eq!(forward, backward);
     }
 
     #[test]
