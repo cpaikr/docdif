@@ -1,0 +1,21 @@
+[package]
+name = "docdif-cli"
+description = "Command-line interface for comparing Word documents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "docdif"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
