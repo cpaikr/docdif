@@ -27,12 +27,15 @@ holds what is left. Remove an item when it lands.
   document defaults' `w:numPr`; and a document with no default style
   (Word then numbers fewer of the styled paragraphs).
 - **Where numbering is not compared:** blank paragraphs of the body (they
-  count, but are not compared), and which list a paragraph of a table
+  count, but are not compared), one whose text is all computed results and
+  which no counterpart is found for, and which list a paragraph of a table
   cell, note, header, footer, or text box is in, where that list begins or
   restarts, and where its levels start: those count as computed there.
 - **Which label shows an edited list:** two lists are matched by the
   paragraphs opposite each other, so where a paragraph was put in another
-  list and kept its label, the next label to differ is listed for it.
+  list or restarts one and kept its label, the next label to differ in the
+  same run of the list is listed for it. When none does, the two files
+  show the same labels and nothing is listed.
 - **Private corpus, M3:** label parity has not run over real documents;
   `check.py` runs it, counts only, once `fixtures/private/` exists and
   Word is there.

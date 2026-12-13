@@ -29,10 +29,11 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::model::{
     Block, Document, HeaderType, NoteKind, Numbering, NumberingProperties, Paragraph, Rule, Start, Style,
-    all_paragraphs,
+    all_paragraphs, is_private,
 };
 use super::reader::{ends_early, is_on};
 use crate::xml::{Element, Event, Parser};
@@ -121,7 +122,8 @@ struct Override {
 /// A `w:num`.
 #[derive(Debug, Clone, Default)]
 struct Num {
-    abstract_id: String,
+    /// `w:abstractNumId`, a number: 01 is 1, as in Word.
+    abstract_id: Option<i32>,
     overrides: BTreeMap<usize, Override>,
 }
 
@@ -140,9 +142,9 @@ struct List {
     single: bool,
     restarts_in_sections: bool,
     /// Each level's format as a change shows it, once asked for.
-    formats: [OnceCell<Rc<str>>; LEVELS],
+    formats: [OnceCell<Arc<str>>; LEVELS],
     /// Each level's [`Numbering::rules`], once asked for.
-    rules: [OnceCell<Rc<[Rule]>>; LEVELS],
+    rules: [OnceCell<Arc<[Rule]>>; LEVELS],
 }
 
 /// The numbering part, read: its lists by `w:numId`.
@@ -187,7 +189,7 @@ impl Definitions {
         let mut abstracts: Vec<Abstract> = Vec::new();
         // An id written twice means the later one. Abstract lists with one
         // w:nsid are one list to Word: the first.
-        let mut by_id: HashMap<String, usize> = HashMap::new();
+        let mut by_id: HashMap<i32, usize> = HashMap::new();
         let mut by_nsid: HashMap<String, usize> = HashMap::new();
         let mut nums: BTreeMap<i32, Num> = BTreeMap::new();
         let mut records = 0usize;
@@ -201,7 +203,9 @@ impl Definitions {
                     if index == next {
                         abstracts.push(list);
                     }
-                    by_id.insert(e.attr("abstractNumId").unwrap_or_default().to_owned(), index);
+                    if let Some(id) = e.attr("abstractNumId").and_then(|v| v.parse().ok()) {
+                        by_id.insert(id, index);
+                    }
                 }
                 Event::Start(e) if e.name == "num" => {
                     let num = read_num(&mut p)?;
@@ -231,7 +235,7 @@ impl Definitions {
         let lists = nums
             .iter()
             .filter_map(|(id, num)| {
-                let counter = *by_id.get(&num.abstract_id)?;
+                let counter = *by_id.get(&num.abstract_id?)?;
                 Some((*id, List::new(counter, defining(counter)?, num)))
             })
             .collect();
@@ -416,7 +420,7 @@ impl List {
     }
 
     /// How `level` and those above it count.
-    fn rules(&self, level: usize) -> &Rc<[Rule]> {
+    fn rules(&self, level: usize) -> &Arc<[Rule]> {
         self.rules[level].get_or_init(|| {
             (0..=level)
                 .map(|l| Rule {
@@ -430,7 +434,7 @@ impl List {
 
     /// A level's format as a change shows it, and as two levels compare:
     /// its text, the format of each number in it, and whether it is legal.
-    fn format(&self, level: usize) -> &Rc<str> {
+    fn format(&self, level: usize) -> &Arc<str> {
         self.formats[level].get_or_init(|| {
             let Some(l) = &self.levels[level] else { return "no format".into() };
             let mut out = String::from("\"");
@@ -438,9 +442,7 @@ impl List {
             for piece in &l.text {
                 // Writing to a String cannot fail.
                 let _ = match piece {
-                    Piece::Text(t) => t.chars().try_for_each(|c| {
-                        if is_private(c) { write!(out, "U+{:04X}", u32::from(c)) } else { write!(out, "{c}") }
-                    }),
+                    Piece::Text(t) => write!(out, "{t}"),
                     Piece::Number(n) => {
                         formats.push(format_of(&self.levels, *n));
                         write!(out, "%{}", n + 1)
@@ -454,10 +456,6 @@ impl List {
             out.into()
         })
     }
-}
-
-const fn is_private(c: char) -> bool {
-    matches!(c, '\u{E000}'..='\u{F8FF}')
 }
 
 /// A level's last number: the one the count goes on from, and the one shown
@@ -563,8 +561,8 @@ impl<'d> Counter<'d> {
             return Ok(());
         }
         let values = self.advance(n, list, level);
-        n.format = Rc::clone(list.format(level));
-        n.rules = Rc::clone(list.rules(level));
+        n.format = Arc::clone(list.format(level));
+        n.rules = Arc::clone(list.rules(level));
         match list.label(level, &values) {
             Ok(label) => n.label = label,
             Err(format) => self.count_unknown(&format!("number format {format}")),
@@ -701,7 +699,7 @@ fn read_num(p: &mut Parser<'_>) -> Result<Num, Error> {
             }
             Event::Start(e) => {
                 if e.name == "abstractNumId" {
-                    e.attr("val").unwrap_or_default().clone_into(&mut out.abstract_id);
+                    out.abstract_id = e.attr("val").and_then(|v| v.parse().ok());
                 }
                 p.skip_element()?;
             }

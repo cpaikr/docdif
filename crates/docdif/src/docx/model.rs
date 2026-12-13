@@ -2,8 +2,9 @@
 //! tracked changes.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -242,9 +243,10 @@ pub struct Numbering {
     /// none, or docdif cannot tell it ([`Document::unlabelled`]).
     pub label: String,
     /// The level's format: its text, the number format of each number in
-    /// it, and `legal` (`"%1.%2" upperRoman, decimal`). Shared by the
+    /// it, and `legal` (`"%1.%2" upperRoman, decimal`). A symbol font's
+    /// bullet stays the private-use character it is. Shared by the
     /// paragraphs at one level of a list.
-    pub format: Rc<str>,
+    pub format: Arc<str>,
     /// Where the count at this level started, when it started here.
     pub start: Option<Start>,
     /// The run of the list the paragraph counts in, from where the list
@@ -258,7 +260,7 @@ pub struct Numbering {
     pub restarted: Option<usize>,
     /// How this level and those above it count, the first level first.
     /// Shared by the paragraphs at one level of a list.
-    pub rules: Rc<[Rule]>,
+    pub rules: Arc<[Rule]>,
 }
 
 /// How a list level counts, whatever its numbers look like.
@@ -301,8 +303,20 @@ impl Numbering {
             Some(n) => format!(", restarts after level {n}"),
             None => String::new(),
         };
-        format!("{label} (level {}, {}{restart}{start})", self.level + 1, self.format)
+        let mut format = String::with_capacity(self.format.len());
+        for c in self.format.chars() {
+            // No font but the bullet's own shows it.
+            // Writing to a String cannot fail.
+            let _ = if is_private(c) { write!(format, "U+{:04X}", u32::from(c)) } else { write!(format, "{c}") };
+        }
+        // A list that is not defined takes any level the file gives.
+        format!("{label} (level {}, {format}{restart}{start})", u16::from(self.level) + 1)
     }
+}
+
+/// A private-use character, as symbol fonts' bullets are.
+pub(super) const fn is_private(c: char) -> bool {
+    matches!(c, '\u{E000}'..='\u{F8FF}')
 }
 
 /// A field (`w:fldChar` with `w:instrText`, or `w:fldSimple`).

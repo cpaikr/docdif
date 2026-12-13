@@ -168,7 +168,8 @@ Contract version 1, shared in shape with xldif and pptdif:
   `image`; `inspect`'s `headers`, `footers`, `textBoxes`, `fields`, and
   `computedFields`; and `text`'s per-block `pictures` and `textBoxes`.
 - M3 added, also without one: the kind `numbering` (also for `--kind`);
-  `label` and, on a `numbering` change, `numbering` in a change's places;
+  `label` and, on a `numbering` change or a text box, note, header, or
+  footer of labels alone, `numbering` in a change's places;
   `inspect`'s `numbered`; `text`'s `label`, `rowLabels`, and
   `textBoxLabels`; and the warning `numbering_unknown`. Heading paths,
   and so `text --heading`, hold a numbered heading's label.

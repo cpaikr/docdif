@@ -590,6 +590,8 @@ fn long_names_are_not_copied_for_each_paragraph() {
     let numbering = list(&[lvl(0, &name, &"%1".repeat(31))]);
     let doc = read(&RawDocument::new(&sequence(&"1:0 ".repeat(50))).numbering(&numbering), View::Accept);
     assert!(doc.paragraphs().all(|p| p.numbering.as_ref().unwrap().format.len() < 1500));
+    let formats: Vec<_> = doc.paragraphs().map(|p| &p.numbering.as_ref().unwrap().format).collect();
+    assert!(formats.iter().all(|f| std::sync::Arc::ptr_eq(f, formats[0])));
     let warnings = doc.warnings("x.docx");
     assert!(warnings[0].message.len() < 200, "{}", warnings[0].message);
     // A w:numId is a number: a long text, which every paragraph of a style
@@ -598,4 +600,47 @@ fn long_names_are_not_copied_for_each_paragraph() {
         style("Long", "Normal", &num_pr(1, 0)).replace(r#"w:numId w:val="1""#, &format!(r#"w:numId w:val="{name}""#));
     let numbering = [decimals(), num(1, 0, "")].concat().replace(r#"w:numId="1""#, &format!(r#"w:numId="{name}""#));
     assert_eq!(labels(&in_style("Long", ""), &numbering, &styles), [""]);
+}
+
+#[test]
+fn an_abstract_list_is_named_by_number() {
+    // As in Word, which numbers on either way.
+    let level = lvl(0, "decimal", "%1.");
+    let padded = num(1, 1, "").replace(r#"abstractNumId w:val="1""#, r#"abstractNumId w:val="01""#);
+    for numbering in [
+        [abstract_num(1, std::slice::from_ref(&level)), padded].concat(),
+        [abstract_num(1, &[level]).replace(r#"abstractNumId="1""#, r#"abstractNumId="01""#), num(1, 1, "")].concat(),
+    ] {
+        assert!(numbering.contains("\"01\""));
+        assert_eq!(labels(&sequence("1:0 1:0"), &numbering, ""), ["1.", "2."]);
+    }
+}
+
+#[test]
+fn a_symbol_is_not_the_text_of_its_code() {
+    let format = |text: &str| {
+        let doc = read(&RawDocument::new(&sequence("1:0")).numbering(&list(&[lvl(0, "bullet", text)])), View::Accept);
+        doc.paragraphs().next().unwrap().numbering.clone().unwrap()
+    };
+    let (symbol, text) = (format("\u{F0B7}"), format("U+F0B7"));
+    assert!(symbol.differs(&text));
+    assert_eq!(
+        symbol.describe(),
+        r#"\u{2022} (level 1, "U+F0B7" bullet, starts the list at 1)"#.replace("\\u{2022}", "\u{2022}")
+    );
+}
+
+#[test]
+fn a_list_not_defined_is_described_at_any_level() {
+    // Word shows "1." there at level 256 as at the first.
+    let doc = read(&RawDocument::new(&sequence("9:255")), View::Accept);
+    let numbering = doc.paragraphs().next().unwrap().numbering.clone().unwrap();
+    assert_eq!(numbering.describe(), "no label (level 256, undefined list)");
+    assert!(doc.warnings("x.docx")[0].message.contains("undefined list"));
+}
+
+#[test]
+fn a_document_can_be_shared_between_threads() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Document>();
 }

@@ -720,6 +720,35 @@ fn a_paragraph_put_in_another_list_is_listed_and_the_rest_are_computed() {
 }
 
 #[test]
+fn an_edit_that_changed_no_label_is_not_put_on_a_later_run_of_the_list() {
+    // w:num 6 restarts the articles at 2, where they stand anyway; w:num 2
+    // then restarts them at 1 in both files.
+    let lists = clause_lists()
+        + r#"<w:num w:numId="6"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="2"/></w:lvlOverride></w:num>"#;
+    let doc = |all: &[(u32, usize)]| {
+        let body: String = all.iter().map(|&(num, k)| numbered(num, 0, CLAUSES[k])).collect();
+        read(&numbered_document(&body).numbering(&lists), View::Accept)
+    };
+    let base = doc(&[(1, 0), (6, 1), (2, 2), (2, 4)]);
+    for (second, restarted) in [(1, "the restart of B"), (4, "B put in another list")] {
+        // In the second case B begins that list at 1, and its label shows.
+        let shown = usize::from(second == 4);
+        let other = doc(&[(1, 0), (second, 1), (2, 2), (2, 3), (2, 4)]);
+        for result in [run(&base, &other), run(&other, &base)] {
+            let kinds = |kind| result.changes.iter().filter(|c| c.kind == kind).count();
+            assert_eq!((kinds(Kind::Paragraph), kinds(Kind::Numbering)), (1, shown), "{restarted}");
+            assert_eq!(result.summary.computed, 1);
+        }
+    }
+    // Where no label differs, nothing is listed.
+    assert!(run(&base, &doc(&[(1, 0), (1, 1), (2, 2), (2, 4)])).changes.is_empty());
+    // In the same run, the next label to differ shows the restart.
+    let result = run(&doc(&[(1, 0), (6, 1), (1, 2)]), &doc(&[(1, 0), (1, 1), (1, 3), (1, 2)]));
+    let expected = [change(Kind::Paragraph, "", "제3조"), change(Kind::Numbering, "제3조", "제4조")];
+    assert_eq!(listed(&result), expected);
+}
+
+#[test]
 fn a_changed_counting_rule_is_listed_where_it_first_shows() {
     let blocks: String = [
         numbered(1, 0, "Loans of volumes"),
@@ -792,6 +821,100 @@ fn a_numbered_paragraph_made_a_line_of_another_is_listed() {
     // Two lines neither of which is numbered are a difference of no text.
     let plain = [paragraph("First item"), paragraph("Second item")].concat();
     assert!(run(&cell(&plain), &cell(&line(&paragraph("First itemBREAKSecond item")))).changes.is_empty());
+}
+
+/// A table of one cell holding `inside`.
+fn one_cell(inside: &str) -> String {
+    format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>{inside}</w:tc></w:tr></w:tbl>"#)
+}
+
+/// A paragraph anchoring a text box holding `inside`.
+fn anchoring(inside: &str) -> String {
+    let anchor = text_box_run("BOX").replace(&paragraph("BOX"), inside);
+    paragraph(CLAUSES[0]).replace("</w:p>", &format!("{anchor}</w:p>"))
+}
+
+#[test]
+fn a_cell_or_text_box_lists_a_format_and_counts_a_number_beside_it() {
+    let (one, two, three) = ("First item", "Second item", "Third item");
+    let base = [numbered(1, 0, one), numbered(1, 0, two), numbered(1, 0, three)].concat();
+    for (other, text, computed) in [
+        // The second in another format, so the third has another number.
+        ([numbered(1, 0, one), numbered(3, 0, two), numbered(1, 0, three)].concat(), 0, 1),
+        // One put in before it, so the lists are of different lengths.
+        ([numbered(1, 0, one), paragraph("Plain"), numbered(3, 0, two), numbered(1, 0, three)].concat(), 1, 1),
+        ([numbered(1, 0, one), paragraph("Plain"), numbered(1, 0, two), numbered(3, 0, three)].concat(), 1, 0),
+    ] {
+        for wrap in [one_cell, anchoring] {
+            let (a, b) = (agreement(&[wrap(&base)]), agreement(&[wrap(&other)]));
+            for result in [run(&a, &b), run(&b, &a)] {
+                let numberings = result.changes.iter().filter(|c| c.kind == Kind::Numbering).count();
+                assert_eq!((result.changes.len(), numberings), (text + 1, 1), "{:#?}", result.changes);
+                assert_eq!(result.summary.computed, computed);
+            }
+        }
+    }
+    // One put in alone changes no other's numbering, but the numbers.
+    let more = [numbered(1, 0, one), numbered(1, 0, "New item"), numbered(1, 0, two), numbered(1, 0, three)].concat();
+    for wrap in [one_cell, anchoring] {
+        let result = run(&agreement(&[wrap(&base)]), &agreement(&[wrap(&more)]));
+        assert!(result.changes.iter().all(|c| c.kind != Kind::Numbering));
+        assert_eq!((result.changes.len(), result.summary.computed), (1, 1));
+    }
+}
+
+#[test]
+fn labels_without_text_are_compared_in_headers_and_text_boxes() {
+    let blank = |num: u32| numbered(num, 0, "");
+    // In a text box.
+    let (a, b) = (agreement(&[anchoring(&blank(1))]), agreement(&[anchoring(&blank(3))]));
+    let result = run(&a, &b);
+    assert_eq!(listed(&result), [change(Kind::Numbering, "", "")]);
+    assert_eq!(
+        numbering(&result.changes[0]),
+        (
+            Some(r#"제1조 (level 1, "제%1조" decimal, starts the list at 1)"#),
+            Some(r#"가. (level 1, "%1." ganada, starts the list at 1)"#)
+        )
+    );
+    // In a header, which shows nothing without the label.
+    let header =
+        |inside: &str| read(&numbered_document(&paragraph(CLAUSES[0])).header(Slot::Default, inside), View::Accept);
+    let (none, first, other) = (header(&paragraph("")), header(&blank(1)), header(&blank(3)));
+    let ids = |r: &Comparison| r.changes.iter().map(|c| (c.id.clone(), c.status)).collect::<Vec<_>>();
+    let id = "header:s1.default:s1.default:numbering".to_owned();
+    assert_eq!(ids(&run(&first, &other)), [(id, Status::Changed)]);
+    let result = run(&none, &first);
+    assert_eq!(ids(&result), [("header:-:s1.default:header".to_owned(), Status::OnlyOther)]);
+    assert!(result.changes[0].other.as_ref().unwrap().numbering.as_ref().unwrap().starts_with("제1조 "));
+    assert!(run(&first, &first).changes.is_empty());
+}
+
+#[test]
+fn a_paragraph_of_computed_text_alone_has_its_numbering_compared() {
+    // Such a paragraph pairs by position (by content it has nothing to pair
+    // on). Here, it is the rest of a cross-reference begun in the one before.
+    let by_position = |a: &Document, b: &Document| {
+        compare(a, b, &CompareOptions { align: AlignMode::Position, ..Default::default() })
+    };
+    let doc = |before: String, num: u32, result: &str| {
+        let field = field_runs(r"REF _Ref1 \h", "SPLIT");
+        let (begin, end) = field.split_once("SPLIT").unwrap();
+        let first = paragraph(CLAUSES[0]).replace("</w:p>", &format!("{begin}one</w:t></w:r></w:p>"));
+        let (open, close) = (r#"<w:r><w:t xml:space="preserve">"#, "</w:p>");
+        let second = numbered(num, 0, "").replace(close, &format!("{open}{result}{end}{close}"));
+        agreement(&[before, first, second])
+    };
+    let base = doc(numbered(1, 0, CLAUSES[1]), 1, "two");
+    let Block::Paragraph(last) = base.body.last().unwrap() else { panic!("a paragraph") };
+    assert!(last.is_computed_only() && last.label() == "제2조", "{last:?}");
+    let result = by_position(&base, &doc(numbered(1, 0, CLAUSES[1]), 3, "two"));
+    assert_eq!(listed(&result), [change(Kind::Numbering, "제2조", "가.")]);
+    assert_eq!((result.summary.computed, result.summary.blocks.changed), (0, 1));
+    // Another number and another result count once.
+    let result = by_position(&base, &doc(paragraph(CLAUSES[1]), 1, "three"));
+    assert_eq!(listed(&result), [change(Kind::Numbering, "제1조", "")]);
+    assert_eq!(result.summary.computed, 1);
 }
 
 #[test]

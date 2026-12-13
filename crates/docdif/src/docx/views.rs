@@ -445,7 +445,7 @@ fn change_listing(ch: &Change, out: &mut String) {
         if let Some(image) = &p.image {
             return format!("[image {image}]");
         }
-        if ch.kind == Kind::Numbering {
+        if ch.kind == Kind::Numbering || p.numbering.is_some() {
             return one_line(&format!("{}: {}", p.numbering.as_deref().unwrap_or("not numbered"), p.text));
         }
         // A note's or text box's place carries the label of the paragraph

@@ -167,7 +167,7 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
     let pkg = RefCell::new(pkg);
     let load = Box::new(|target: &str| pkg.borrow_mut().read_bytes(target));
     let mut reader = Reader::new(view, &styles, limits.max_records, load);
-    reader.records += list_records;
+    reader.count(list_records)?;
     reader.style_numbers = definitions.style_numbers(&styles.paragraph, styles.numbering);
     reader.images = image_relationships(&rels);
     let body = reader.document(&mut Parser::new(&text, &main))?;
@@ -353,6 +353,8 @@ struct Styles {
     /// (`w:rPrDefault`).
     numbering: NumberingProperties,
     hidden: bool,
+    /// The paragraph and character styles read, those of one id each.
+    read: usize,
 }
 
 /// How many styles a chain of `w:basedOn` is followed through for hidden
@@ -442,7 +444,8 @@ fn read_styles(text: &str, part: &str, max_records: usize) -> Result<Styles, Err
                         style.name.clone_from(&style.id);
                     }
                     kept.push(style);
-                    if out.paragraph.len() + character.len() > max_records {
+                    out.read += 1;
+                    if out.read > max_records {
                         return Err(too_many(max_records));
                     }
                 }
@@ -837,8 +840,8 @@ impl<'s> Reader<'s> {
             written_tables: 0,
             at: Location::Paragraph { paragraph: 0 },
             awaiting: Vec::new(),
-            // The styles kept are records too.
-            records: styles.paragraph.len() + styles.character.len(),
+            // The styles read are records too.
+            records: styles.read,
             max_records,
             fields: Fields::default(),
             field_begins: 0,
@@ -931,7 +934,12 @@ impl<'s> Reader<'s> {
     }
 
     fn record(&mut self) -> Result<(), Error> {
-        self.records += 1;
+        self.count(1)
+    }
+
+    /// Counts `n` records against the limit.
+    fn count(&mut self, n: usize) -> Result<(), Error> {
+        self.records += n;
         if self.records > self.max_records {
             return Err(too_many(self.max_records));
         }
