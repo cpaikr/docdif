@@ -31,7 +31,8 @@ from pathlib import Path
 
 # python -I leaves the script's folder off the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from revision_parity import MSO_AUTOMATION_SECURITY_FORCE_DISABLE, WD_ALERTS_NONE, WD_DO_NOT_SAVE, close  # noqa: E402
+import word_app  # noqa: E402
+from word_app import WD_DO_NOT_SAVE  # noqa: E402
 
 WD_WITHIN_TABLE = 12
 SECTION_BREAK = "\x0c"
@@ -97,6 +98,7 @@ def main(argv: list[str]) -> int:
     import pywintypes
     import win32com.client as win32
 
+    word_app.utf8_output()
     show = "--show" in argv
     args = [a for a in argv if a != "--show"]
     if not args:
@@ -118,12 +120,9 @@ def main(argv: list[str]) -> int:
     # Everything opened is a copy here, and the folder is removed at the end.
     work = Path(tempfile.mkdtemp(prefix="docdif-num-"))
     app = None
-    # A Word of this script's own, as in revision_parity.py.
     try:
         if todo:
-            app = win32.DispatchEx("Word.Application")
-            app.DisplayAlerts = WD_ALERTS_NONE
-            app.AutomationSecurity = MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+            app, before = word_app.start(win32)
         for n, (path, wanted) in enumerate(todo):
             copy = work / f"{n}{path.suffix}"
             shutil.copyfile(path, copy)
@@ -153,7 +152,7 @@ def main(argv: list[str]) -> int:
                         print(f"    docdif shows {len(ours)} labels, Word {len(word)}")
     finally:
         if app is not None:
-            close(app)
+            word_app.finish(app, before, work)
         shutil.rmtree(work, ignore_errors=True)
     print(
         f"  numbering parity: {len(todo)} document(s), {views} view(s), {labels} label(s); {differing} view(s) differ, "

@@ -18,12 +18,14 @@ index.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import posixpath
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import unquote
@@ -227,8 +229,20 @@ def word_parity(docs: list[Path]) -> None:
         return
     oracle("revision_parity.py", "revision parity with Word", docs)
     oracle("numbering_parity.py", "numbering parity with Word", docs)
+    oracle_output()
     if private := private_documents():
         oracle("numbering_parity.py", "private numbering parity with Word", private, show=False)
+
+
+def oracle_output() -> None:
+    """The label oracle prints a name no system code page holds through a
+    pipe, where Python would otherwise use that code page."""
+    missing = f"{chr(0x2022)}{chr(0xB098)}.docx"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / "numbering_parity.py"), "--show", str(EXE), missing], capture_output=True
+    )
+    if f"could not inspect {missing}".encode() not in proc.stdout:
+        fail("oracle output is not UTF-8")
 
 
 def run_json(args: list[str]) -> tuple[int, dict]:
@@ -305,7 +319,70 @@ def word_fixture_helpers() -> None:
         print(f"ok   word fixture leak matcher ({len(cases) + 1} cases)")
 
 
+class StandInWord:
+    """What word_app.finish uses of Word: open documents by full name."""
+
+    def __init__(self, names: list[str], protected: int = 0) -> None:
+        self.open, self.did = names, []
+        self.Visible = False
+        self.DisplayAlerts = self.AutomationSecurity = 0
+        self.ProtectedViewWindows = type("Windows", (), {"Count": protected})
+
+    @property
+    def Documents(self):  # noqa: N802 - Word's name
+        word = self
+
+        class Documents:
+            Count = len(word.open)
+
+            def __call__(self, i: int):
+                name = word.open[i - 1]
+                close = lambda *_: word.open.remove(name)  # noqa: E731
+                return type("Document", (), {"FullName": name, "Close": close})()
+
+        return Documents()
+
+    def Quit(self, *_) -> None:  # noqa: N802
+        self.did.append("quit")
+
+
+def word_app_helpers() -> None:
+    """The scripts' Word closes only their own documents, and is left to
+    the user, shown and with its settings back, when it holds another."""
+    from word_app import finish
+
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder, "work")
+        work.mkdir()
+        ours, sibling = str(work / "0.docx"), str(Path(folder, "work-2", "a.docx"))
+        before = {"DisplayAlerts": -1, "AutomationSecurity": 1}
+        wrong = []
+        for names, protected, kept in [
+            ([ours], 0, []),
+            ([], 0, []),
+            ([ours, sibling], 0, [sibling]),
+            (["Document1", ours], 0, ["Document1"]),
+            (["https://example.com/work/a.docx"], 0, ["https://example.com/work/a.docx"]),
+            ([], 1, []),
+        ]:
+            word = StandInWord(list(names), protected)
+            with contextlib.redirect_stdout(io.StringIO()):
+                quitting = finish(word, before, work)
+            left = bool(kept or protected)
+            session = (word.Visible, word.DisplayAlerts, word.AutomationSecurity)
+            if (quitting, word.did, word.open) != (not left, [] if left else ["quit"], kept) or (
+                session != ((True, -1, 1) if left else (False, 0, 0))
+            ):
+                wrong.append((names, protected))
+    if wrong:
+        fail(f"word session: wrong on {wrong}")
+    else:
+        print("ok   word session (6 cases)")
+
+
 def main() -> int:
+    # A piped stdout otherwise takes the system code page (cp949).
+    sys.stdout.reconfigure(encoding="utf-8")
     run_cargo()
     cli_smoke()
     docs = fixtures()
@@ -313,6 +390,7 @@ def main() -> int:
     word_parity(docs)
     private_smoke()
     word_fixture_helpers()
+    word_app_helpers()
     if errors:
         print(f"\n{len(errors)} check(s) failed")
         return 1

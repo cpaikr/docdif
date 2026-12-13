@@ -12,19 +12,27 @@ holds what is left. Remove an item when it lands.
   `ideographZodiacTraditional`. Their paragraphs show no label and a
   `numbering_unknown` warning counts them, as it does for a list that is
   not defined (Word shows "1." there). Add one when a real document needs
-  it. `ordinal` is written in English (1st); Word
-  follows the paragraph's language (French 2e).
+  it. `ordinal` is written in English (1st); Word follows the paragraph's
+  language (French 2e).
 - **Labels known to differ from Word's,** none seen in a Word-saved
   document: a visible paragraph right after one whose paragraph mark
   alone is hidden has no label in Word and has one here; styles based on
   each other in a circle, and an abstract list written after the
-  `w:num` that names it, are read by docdif's own rule.
+  `w:num` that names it, are read by docdif's own rule. So are, seen in
+  hand-written documents only: a list with `w15:restartNumberingAfterBreak`
+  whose first paragraph is in a `w:num` with a `w:startOverride` of 5
+  (Word counts 1, 5, docdif 5, 6); text
+  hidden by the default style or the document defaults, whose hidden
+  paragraphs Word sometimes counts; a level above the first in the
+  document defaults' `w:numPr`; and a document with no default style
+  (Word then numbers fewer of the styled paragraphs).
 - **Where numbering is not compared:** blank paragraphs of the body (they
-  count, but are not compared), and a list that begins or restarts inside
-  a table cell, note, header, footer, or text box on one side only, which
-  counts as computed there. A list that begins in a table's deleted row
-  and goes on below the table shows one `numbering` change there, at the
-  paragraph the list then begins with.
+  count, but are not compared), and which list a paragraph of a table
+  cell, note, header, footer, or text box is in, where that list begins or
+  restarts, and where its levels start: those count as computed there.
+- **Which label shows an edited list:** two lists are matched by the
+  paragraphs opposite each other, so where a paragraph was put in another
+  list and kept its label, the next label to differ is listed for it.
 - **Private corpus, M3:** label parity has not run over real documents;
   `check.py` runs it, counts only, once `fixtures/private/` exists and
   Word is there.
@@ -164,14 +172,23 @@ each held by `crates/docdif/tests/numbering.rs` or the format table in
   numbers at each level of a list: the one `w:pStyle` names if it numbers
   in that list, else the first in `styles.xml`.
 - Not counted: a wholly hidden paragraph, an empty one that only ends a
-  section, and an empty cell merged into the one above.
+  section, and an empty cell merged into the one above. Text is hidden
+  by its own `w:vanish`, else by its styles: a paragraph style and a
+  character style that both hide it show it.
+- A `w:pStyle` naming no style is the default one. `w:numPr` in the
+  document defaults numbers every paragraph that says nothing else, as if
+  the default style had it.
 - Reject All restores the style a `w:pPrChange` holds, not only its
   numbering.
 - The body, its text boxes, headers and footers together, footnotes, and
   endnotes each count apart. The oracle covers the body only, and the
   order of text boxes inside headers is a guess.
 - Circled numbers end at ⑮ with this Korean Word and turn to plain
-  digits after it.
+  digits after it. Korean counting drops the 1 that ends a number of ten
+  thousands: 110000 is 십만, like 100000. docdif writes what Word does.
+  Checked against Word at 271 chosen and 570 random numbers a format.
+- Word shows no label for lists beyond about the 2,046th `w:num` of a
+  document. docdif labels them.
 
 Still unverified: which header and footer Word shows in a
 section that names none (read as the previous section's, per the

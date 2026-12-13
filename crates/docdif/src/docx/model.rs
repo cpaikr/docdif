@@ -234,7 +234,7 @@ pub struct Paragraph {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Numbering {
     /// The list (`w:numId`).
-    pub num: String,
+    pub num: i32,
     /// The list level, 0 for the first.
     pub level: u8,
     /// The label as Word shows it (`제3조`, `1.1`, `(a)`), without the tab or
@@ -250,6 +250,25 @@ pub struct Numbering {
     /// The run of the list the paragraph counts in, from where the list
     /// began or was restarted: a number of its own among its story's.
     pub run: usize,
+    /// The list whose count the paragraph shares: the abstract list
+    /// (`w:abstractNum`), by its place in the numbering part.
+    pub counter: usize,
+    /// The run the list's own `w:startOverride` for this level began, here
+    /// or at a paragraph before: it restarts only once.
+    pub restarted: Option<usize>,
+    /// How this level and those above it count, the first level first.
+    /// Shared by the paragraphs at one level of a list.
+    pub rules: Rc<[Rule]>,
+}
+
+/// How a list level counts, whatever its numbers look like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    /// The number it starts at.
+    pub start: i64,
+    /// `w:lvlRestart`: 0 never restarts, n restarts after level n or one
+    /// above it; by default, after any level above.
+    pub restart: Option<usize>,
 }
 
 /// A count that starts at a paragraph instead of going on.
@@ -269,7 +288,7 @@ impl Numbering {
     }
 
     /// The label, level, and format, and where a count starts there that
-    /// begins the list or is not at 1: `1.2 (level 2, "%1.%2" decimal, decimal)`.
+    /// begins the list or is not at 1, and a restart rule of its own: `1.2 (level 2, "%1.%2" decimal, decimal)`.
     pub fn describe(&self) -> String {
         let label = if self.label.is_empty() { "no label" } else { &self.label };
         let start = match self.start {
@@ -277,7 +296,12 @@ impl Numbering {
             Some(Start { at, list: false }) if at != 1 => format!(", starts at {at}"),
             _ => String::new(),
         };
-        format!("{label} (level {}, {}{start})", self.level + 1, self.format)
+        let restart = match self.rules.last().and_then(|r| r.restart) {
+            Some(0) => ", never restarts".to_owned(),
+            Some(n) => format!(", restarts after level {n}"),
+            None => String::new(),
+        };
+        format!("{label} (level {}, {}{restart}{start})", self.level + 1, self.format)
     }
 }
 
@@ -551,14 +575,16 @@ pub struct Style {
     pub outline: Option<Option<u8>>,
     /// The style's own `w:numPr`.
     pub numbering: NumberingProperties,
+    /// The style's own `w:vanish`: hidden text.
+    pub hidden: Option<bool>,
     pub default: bool,
 }
 
 /// The numbering properties of a style or paragraph as written: `w:numId`
 /// and `w:ilvl`, each on its own.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NumberingProperties {
-    pub num: Option<String>,
+    pub num: Option<i32>,
     pub level: Option<u8>,
 }
 

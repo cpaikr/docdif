@@ -23,16 +23,15 @@
 //!   that is all computed results, is counted in `summary.computed` and not
 //!   listed.
 //! - **Numbering**: paired paragraphs at another list level, in another
-//!   number format or label text, numbered on one side only, or where a
-//!   list begins or restarts on one side and goes on (or starts at another
-//!   number) on the other are a `numbering` change. A label that differs
-//!   for any other reason follows from the paragraphs before it and is
-//!   counted in `summary.computed`. So is one that begins a list only
-//!   because the paragraph that does on the other side has no counterpart
-//!   in place ([`Headless`]), or whose paragraph moved. A cell's, note's, header's,
-//!   footer's, or text box's paragraphs compare one by one when both sides
-//!   have as many; a restart there counts as computed. Labels take no part
-//!   in the pairing, and blank paragraphs none in the body's comparison.
+//!   number format or label text, numbered on one side only, or put in
+//!   another list, restarted, or counted by another rule
+//!   ([`renumbered_in_place`]) are a `numbering` change. A label that
+//!   differs for any other reason follows from the paragraphs before it, or
+//!   from its own having moved, and is counted in `summary.computed`. A
+//!   cell's, note's, header's, footer's, or text box's paragraphs compare
+//!   one by one, by level and format alone: a list begun, restarted, or
+//!   counted otherwise there counts as computed. Labels take no part in the
+//!   pairing, and blank paragraphs none in the body's comparison.
 //! - **Pictures and text boxes** hang off a paragraph or cell and compare
 //!   on its pair: equal ones pair first, in order, and the rest by
 //!   position. Pictures compare by image, text boxes by their content. Those
@@ -50,6 +49,7 @@
 //! sides) and is turned round when that is not the order given, so swapping
 //! the files mirrors the result. Ties break by index, never by hash order.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -299,13 +299,8 @@ pub struct Comparison {
 pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> Comparison {
     let a = Side::new(base);
     let b = Side::new(other);
-    let mut work = Work {
-        fell_back: false,
-        to_mark: Vec::new(),
-        computed: 0,
-        references: Vec::new(),
-        headless: Headless::default(),
-    };
+    let mut work =
+        Work { fell_back: false, to_mark: Vec::new(), computed: 0, references: Vec::new(), renumbered: HashSet::new() };
     let matched = match options.align {
         AlignMode::Position => positional(a.blocks.len(), b.blocks.len()),
         AlignMode::Content => {
@@ -315,7 +310,7 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
         }
     };
 
-    work.headless = Headless::new(&a, &b, &matched);
+    work.renumbered = renumbered_in_place(&steps(&a, &b, &matched));
 
     let mut changes = Vec::new();
     // The block pair, by index into `pairs`, each body change was found in.
@@ -442,45 +437,158 @@ struct Work<'d> {
     /// text boxes, in the order the pairs are found: their notes pair in
     /// reference order.
     references: Vec<(Vec<&'d NoteRef>, Vec<&'d NoteRef>)>,
-    headless: Headless,
+    /// [`renumbered_in_place`], for the body.
+    renumbered: HashSet<usize>,
 }
 
-/// The runs of lists ([`Numbering::run`]) on each side whose first
-/// paragraph has no counterpart in place: deleted, moved, or numbered
-/// otherwise in the other file. The run then begins there with the next
-/// paragraph of the list, which nobody edited.
-#[derive(Default)]
-struct Headless {
-    a: HashSet<usize>,
-    b: HashSet<usize>,
+/// Two numbered paragraphs opposite each other in the body, at one level
+/// and in one format.
+struct Step<'d> {
+    a: &'d Numbering,
+    b: &'d Numbering,
+    /// The base paragraph, as [`SideBlock::index`]; `None` for a blank
+    /// one, which counts but is not compared.
+    paragraph: Option<usize>,
 }
 
-impl Headless {
-    fn new(base: &Side<'_>, other: &Side<'_>, matched: &Matched) -> Self {
-        let kept = || matched.pairs.iter().filter(|p| !matched.moved.contains(p));
-        Headless {
-            a: headless(base, other, &kept().copied().collect()),
-            b: headless(other, base, &kept().map(|&(i, j)| (j, i)).collect()),
+/// The numbered paragraphs of the blocks paired in place, in order. Blank
+/// ones have no pair of their own: those between two pairs are opposite
+/// each other when both sides have as many.
+fn steps<'d>(a: &Side<'d>, b: &Side<'d>, matched: &Matched) -> Vec<Step<'d>> {
+    fn blanks<'s, 'd>(side: &'s Side<'d>, from: &mut usize, upto: usize) -> &'s [(usize, &'d Numbering)] {
+        let rest = &side.blanks[*from..];
+        let found = &rest[..rest.partition_point(|(before, _)| *before <= upto)];
+        *from += found.len();
+        found
+    }
+    let mut pairs: Vec<(usize, usize)> = matched.pairs.iter().filter(|p| !matched.moved.contains(p)).copied().collect();
+    pairs.sort_unstable();
+    pairs.push((a.blocks.len(), b.blocks.len()));
+    let (mut from_a, mut from_b) = (0, 0);
+    let mut out = Vec::new();
+    for (i, j) in pairs {
+        let (x, y) = (blanks(a, &mut from_a, i), blanks(b, &mut from_b, j));
+        if x.len() == y.len() {
+            out.extend(x.iter().zip(y).map(|(x, y)| Step { a: x.1, b: y.1, paragraph: None }));
+        }
+        if let (Some(x), Some(y)) = (a.blocks.get(i), b.blocks.get(j))
+            && let (Block::Paragraph(p), Block::Paragraph(q)) = (x.block, y.block)
+            && let (Some(p), Some(q)) = (&p.numbering, &q.numbering)
+        {
+            out.push(Step { a: p, b: q, paragraph: Some(x.index) });
         }
     }
+    out.retain(|s| !s.a.differs(s.b));
+    out
 }
 
-/// One side of [`Headless`]; `paired` gives the other side's block for each
-/// of its blocks paired in place.
-fn headless(side: &Side<'_>, opposite: &Side<'_>, paired: &HashMap<usize, usize>) -> HashSet<usize> {
-    fn numbering<'d>(blk: &SideBlock<'d>) -> Option<&'d Numbering> {
-        match blk.block {
-            Block::Paragraph(p) => p.numbering.as_deref(),
-            // A run that begins in a paired table's cell is not followed.
-            Block::Table(_) => None,
+/// Which counting list ([`Numbering::counter`]) of one side is which of the
+/// other's. Each goes with the one most of its paragraphs are opposite, one
+/// to one; a list left over was split off or merged, and joins the list its
+/// paragraphs are opposite most.
+fn counterparts(steps: &[Step<'_>]) -> HashSet<(usize, usize)> {
+    let mut met: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    for (at, s) in steps.iter().enumerate() {
+        met.entry((s.a.counter, s.b.counter)).or_insert((0, at)).0 += 1;
+    }
+    let mut met: Vec<_> = met.into_iter().collect();
+    // The steps are in one order on both sides, so a tie is too.
+    met.sort_unstable_by_key(|&(_, (count, first))| (Reverse(count), first));
+    let (mut links, mut used_a, mut used_b) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for one_to_one in [true, false] {
+        for &((a, b), _) in &met {
+            let taken = (used_a.contains(&a), used_b.contains(&b));
+            if taken == (false, false) || (!one_to_one && taken != (true, true)) {
+                links.insert((a, b));
+                used_a.insert(a);
+                used_b.insert(b);
+            }
         }
     }
-    let lost = |block: Option<usize>| {
-        let Some((block, pair)) = block.and_then(|k| Some((k, *paired.get(&k)?))) else { return true };
-        let (here, there) = (numbering(&side.blocks[block]), numbering(&opposite.blocks[pair]));
-        here.is_some_and(|n| there.is_none_or(|m| n.differs(m)))
-    };
-    side.runs.iter().filter(|(_, block)| lost(*block)).map(|(run, _)| *run).collect()
+    links
+}
+
+/// The base paragraphs, as [`SideBlock::index`], whose label differs because
+/// their own numbering was edited, not only because other paragraphs came,
+/// went, or were edited. Level and format aside, that is:
+///
+/// - a paragraph in another list than its neighbours say
+///   ([`counterparts`]);
+/// - the first of a list split off another, or merged into it;
+/// - one the list restarts at on one side, where the other side goes
+///   straight on from the paragraph before. Not when that side's restart
+///   was used up by a paragraph this side does not have;
+/// - the first whose level, or one above it, starts or restarts by another
+///   rule.
+///
+/// Where the label is still the same, the next one that differs stands for
+/// it.
+fn renumbered_in_place(steps: &[Step<'_>]) -> HashSet<usize> {
+    #[derive(Default)]
+    struct Link {
+        /// The runs of the last step.
+        last: Option<(usize, usize)>,
+        /// Changed, with no label to show for it yet.
+        pending: bool,
+    }
+    fn begins(n: &Numbering) -> bool {
+        n.start.is_some_and(|s| s.list)
+    }
+    let counterparts = counterparts(steps);
+    let mut links: HashMap<(usize, usize), Link> = HashMap::new();
+    let (mut seen_a, mut seen_b) = (HashSet::new(), HashSet::new());
+    // The runs that begin at a step.
+    let (mut begun_a, mut begun_b) = (HashSet::new(), HashSet::new());
+    // The level rules found to differ, by the two lists.
+    let mut told: HashSet<(i32, i32, usize)> = HashSet::new();
+    // The two lists of a paragraph put in another, with no label to show for
+    // it yet.
+    let mut stray: Option<(usize, usize)> = None;
+    let mut out = HashSet::new();
+    for Step { a, b, paragraph } in steps {
+        let counters = (a.counter, b.counter);
+        if begins(a) {
+            begun_a.insert(a.run);
+        }
+        if begins(b) {
+            begun_b.insert(b.run);
+        }
+        let link = counterparts.contains(&counters).then(|| links.entry(counters).or_default());
+        let mut changed = link.is_none();
+        if changed {
+            stray = Some(counters);
+        }
+        if let Some(link) = link {
+            link.pending |= match link.last {
+                None => seen_a.contains(&a.counter) || seen_b.contains(&b.counter),
+                Some((run_a, run_b)) => match (begins(a), begins(b)) {
+                    (true, false) => b.run == run_b && b.restarted.is_none_or(|run| begun_b.contains(&run)),
+                    (false, true) => a.run == run_a && a.restarted.is_none_or(|run| begun_a.contains(&run)),
+                    _ => false,
+                },
+            };
+            link.last = Some((a.run, b.run));
+            seen_a.insert(a.counter);
+            seen_b.insert(b.counter);
+            if a.label != b.label && paragraph.is_some() {
+                changed = std::mem::take(&mut link.pending);
+            }
+        }
+        let Some(paragraph) = paragraph.filter(|_| a.label != b.label) else { continue };
+        if stray.is_some_and(|(x, y)| x == a.counter || y == b.counter) {
+            stray = None;
+            changed = true;
+        }
+        for level in 0..a.rules.len().min(b.rules.len()) {
+            if a.rules[level] != b.rules[level] {
+                changed |= told.insert((a.num, b.num, level));
+            }
+        }
+        if changed {
+            out.insert(paragraph);
+        }
+    }
+    out
 }
 
 /// A paragraph's numbering, if it has one.
@@ -495,7 +603,7 @@ enum Renumbered {
     Changed,
 }
 
-/// Compares two paragraphs' numbering, but for where lists begin.
+/// Compares two paragraphs' numbering by themselves.
 fn renumbered(a: Option<&Numbering>, b: Option<&Numbering>) -> Renumbered {
     match (a, b) {
         (None, None) => Renumbered::Same,
@@ -510,28 +618,13 @@ fn renumbered(a: Option<&Numbering>, b: Option<&Numbering>) -> Renumbered {
     }
 }
 
-impl Headless {
-    /// Compares the numbering of two body paragraphs paired in place. One
-    /// where a list begins or restarts on one side only is a change, unless
-    /// the other side's run lost the paragraph it began with.
-    fn renumbered(&self, a: Option<&Numbering>, b: Option<&Numbering>) -> Renumbered {
-        let found = renumbered(a, b);
-        let (Some(a), Some(b), Renumbered::Computed) = (a, b, found) else { return found };
-        let changed = match (a.start, b.start) {
-            (Some(x), Some(y)) => x.at != y.at,
-            (Some(x), None) => x.list && !self.b.contains(&b.run),
-            (None, Some(y)) => y.list && !self.a.contains(&a.run),
-            (None, None) => false,
-        };
-        if changed { Renumbered::Changed } else { found }
-    }
-}
-
-/// Compares the numbering of two lists of paragraphs one by one; lists of
-/// different lengths differ in text, which is listed as such.
-fn renumbered_each(a: &[Numbered], b: &[Numbered]) -> Renumbered {
+/// Compares the numbering of two lists of paragraphs one by one. Lists of
+/// different lengths differ in text, which is listed as such, unless their
+/// texts are the `same`: a numbered paragraph became a line of another.
+fn renumbered_each(a: &[Numbered], b: &[Numbered], same: bool) -> Renumbered {
     if a.len() != b.len() {
-        return Renumbered::Same;
+        let numbered = a.iter().chain(b).any(Option::is_some);
+        return if same && numbered { Renumbered::Changed } else { Renumbered::Same };
     }
     a.iter().zip(b).map(|(x, y)| renumbered(x.as_deref(), y.as_deref())).max().unwrap_or(Renumbered::Same)
 }
@@ -644,16 +737,16 @@ impl SideBlock<'_> {
 
 struct Side<'d> {
     blocks: Vec<SideBlock<'d>>,
-    /// Each run of a list, with the block it begins in; `None` for a blank
-    /// paragraph, which is not compared.
-    runs: Vec<(usize, Option<usize>)>,
+    /// The numbering of each blank paragraph, which is not compared, with
+    /// the index in `blocks` it stands before.
+    blanks: Vec<(usize, &'d Numbering)>,
 }
 
 impl<'d> Side<'d> {
     fn new(doc: &'d Document) -> Self {
         let mut blocks = Vec::new();
         let (mut paragraphs, mut tables) = (0, 0);
-        let mut runs = Vec::new();
+        let mut blanks = Vec::new();
         let mut path: Vec<(u8, Rc<str>)> = Vec::new();
         let shared = |path: &[(u8, Rc<str>)]| -> Rc<[Rc<str>]> { path.iter().map(|(_, t)| Rc::clone(t)).collect() };
         let mut current = shared(&path);
@@ -668,6 +761,8 @@ impl<'d> Side<'d> {
                     }
                     if !p.is_blank() {
                         blocks.push(SideBlock { block, index: paragraphs, heading: Rc::clone(&current) });
+                    } else if let Some(n) = &p.numbering {
+                        blanks.push((blocks.len(), n.as_ref()));
                     }
                     if let Some(level) = heading {
                         path.push((level, Rc::from(p.title())));
@@ -679,13 +774,8 @@ impl<'d> Side<'d> {
                     blocks.push(SideBlock { block, index: tables, heading: Rc::clone(&current) });
                 }
             }
-            let at = (!matches!(block, Block::Paragraph(p) if p.is_blank())).then(|| blocks.len() - 1);
-            for p in cell_paragraphs(std::slice::from_ref(block)) {
-                let beginning = p.numbering.as_deref().filter(|n| n.start.is_some_and(|s| s.list));
-                runs.extend(beginning.map(|n| (n.run, at)));
-            }
         }
-        Self { blocks, runs }
+        Self { blocks, blanks }
     }
 }
 
@@ -1062,7 +1152,8 @@ fn compare_blocks<'d>(
             let (na, nb) = (pa.numbering.as_deref(), pb.numbering.as_deref());
             // A moved paragraph counts from another place, whatever begins
             // there.
-            let found = if moved { renumbered(na, nb) } else { work.headless.renumbered(na, nb) };
+            let edited = !moved && work.renumbered.contains(&a.index);
+            let found = if edited { Renumbered::Changed } else { renumbered(na, nb) };
             let places = || (place(a, &pa.text), place(b, &pb.text));
             let each = (std::slice::from_ref(&pa.numbering), std::slice::from_ref(&pb.numbering));
             list_numbering((found, computed), &prefix, &b.heading(), places, each, out, work);
@@ -1348,7 +1439,8 @@ fn compare_tables<'d>(
                 work.to_mark.push(out.len() - 1);
             }
             // Only real cells, which are opposite each other, hold fields.
-            let computed = at_grid(&ka, ra, ca) == at_grid(&kb, rb, cb) && at_grid(&ga, ra, ca) != at_grid(&gb, rb, cb);
+            let same = at_grid(&ka, ra, ca) == at_grid(&kb, rb, cb);
+            let computed = same && at_grid(&ga, ra, ca) != at_grid(&gb, rb, cb);
             if let (Some(x), Some(y)) = (cell_a, cell_b) {
                 let each = (cell_numbering(x), cell_numbering(y));
                 let places = || {
@@ -1356,7 +1448,7 @@ fn compare_tables<'d>(
                         |table, r, c, cell: &Cell| labelled(Some(cell), at(table, Some(r), Some(c), cell.text()));
                     (place(ta_index, ra, ca, x), place(tb_index, rb, cb, y))
                 };
-                let found = renumbered_each(&each.0, &each.1);
+                let found = renumbered_each(&each.0, &each.1, same);
                 list_numbering((found, computed), &id, &owned(heading), places, (&each.0, &each.1), out, work);
                 seen_a.insert((ra, ca));
                 seen_b.insert((rb, cb));
@@ -1655,9 +1747,10 @@ fn compare_unit(
                 out.push(change(Status::Changed, Some(base), Some(other), &b.spot.heading));
                 work.to_mark.push(out.len() - 1);
             }
-            let computed = ta.content == tb.content && ta.text != tb.text;
+            let same = ta.content == tb.content;
+            let computed = same && ta.text != tb.text;
             let places = || (a.spot.place.with_text(ta.text.clone()), b.spot.place.with_text(tb.text.clone()));
-            let found = renumbered_each(&ta.numbering, &tb.numbering);
+            let found = renumbered_each(&ta.numbering, &tb.numbering, same);
             let each = (ta.numbering.as_slice(), tb.numbering.as_slice());
             list_numbering((found, computed), pictures_prefix, &b.spot.heading, places, each, out, work);
             compare_pictures(&ta.pictures, &tb.pictures, (&a.spot, &b.spot), pictures_prefix, out);

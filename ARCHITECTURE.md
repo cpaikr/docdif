@@ -66,10 +66,13 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     cell only one file has; notes pair through references in
     paired paragraphs, cells, and text boxes, then by content; headers and footers by section
     and type in use; sections by index. A paired paragraph's list level,
-    number format, label text, or beginning of a list (a restart) that
-    differs, or numbering on one side only, is a `numbering` change next
-    to any change of its text; a label that differs for any other reason
-    follows from the paragraphs before it and counts as computed. Labels
+    number format, or label text that differs, or numbering on one side
+    only, is a `numbering` change next to any change of its text. So is,
+    in the body, a paragraph put in another list, the first of a list
+    split or merged, a restart the other side goes straight past, and the
+    first label a level's changed start or restart rule shows in. A label
+    that differs for any other reason follows from the paragraphs before
+    it and counts as computed. Labels
     take no part in alignment. Ids are built from locations
     (`body:p3:p3:i1-1`, `note:f1:f1:note`,
     `header:s1.default:s1.default:header`, `section:s2:s2:section`,
@@ -110,6 +113,9 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 - [`scripts/word_fixture.py`](scripts/word_fixture.py) has Word (COM, on
   Windows) save the invented documents in [`fixtures/word/`](fixtures/word),
   the evidence for file-format facts.
+- [`scripts/word_app.py`](scripts/word_app.py) starts and ends Word for
+  the scripts that need one. It closes only documents in the script's own
+  folder, and leaves a Word that holds any other open, shown to the user.
 - Three oracles check the reader from outside, all run by `check.py`:
   [`scripts/parity.py`](scripts/parity.py) compares `docdif text` with
   python-docx; on Windows with Word,

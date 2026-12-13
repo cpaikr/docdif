@@ -26,12 +26,13 @@
 //! warnings count it (`Document::unlabelled`).
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::model::{
-    Block, Document, HeaderType, NoteKind, Numbering, NumberingProperties, Paragraph, Start, Style, all_paragraphs,
+    Block, Document, HeaderType, NoteKind, Numbering, NumberingProperties, Paragraph, Rule, Start, Style,
+    all_paragraphs,
 };
 use super::reader::{ends_early, is_on};
 use crate::xml::{Element, Event, Parser};
@@ -42,6 +43,9 @@ const LEVELS: usize = 9;
 /// The most characters (UTF-16 units, a number being one) Word keeps of a
 /// level's text.
 const MAX_TEXT: usize = 31;
+/// The most characters kept of a number format's name, which every level
+/// naming it repeats: more than any docdif knows has.
+const MAX_FORMAT: usize = 32;
 /// The most label text a document's paragraphs hold together, far beyond a
 /// real document: one level's text can make a label of a thousand letters.
 const MAX_LABELS: usize = 64 << 20;
@@ -137,38 +141,40 @@ struct List {
     restarts_in_sections: bool,
     /// Each level's format as a change shows it, once asked for.
     formats: [OnceCell<Rc<str>>; LEVELS],
+    /// Each level's [`Numbering::rules`], once asked for.
+    rules: [OnceCell<Rc<[Rule]>>; LEVELS],
 }
 
 /// The numbering part, read: its lists by `w:numId`.
 #[derive(Default)]
 pub(super) struct Definitions {
-    lists: BTreeMap<String, List>,
+    lists: BTreeMap<i32, List>,
 }
 
 impl NumberingProperties {
     /// Reads a `w:numId` or `w:ilvl`.
     pub(super) fn read(&mut self, e: &Element) {
         match e.name.as_str() {
-            "numId" => self.num = e.attr("val").map(str::to_owned),
+            "numId" => self.num = e.attr("val").and_then(|v| v.parse().ok()),
             "ilvl" => self.level = e.attr("val").and_then(|v| v.parse().ok()),
             _ => {}
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(self) -> bool {
         self.num.is_none() && self.level.is_none()
     }
 
     /// These properties, with what they leave out taken from `base`.
     #[must_use]
-    pub(super) fn or(self, base: &Self) -> Self {
-        Self { num: self.num.or_else(|| base.num.clone()), level: self.level.or(base.level) }
+    pub(super) fn or(self, base: Self) -> Self {
+        Self { num: self.num.or(base.num), level: self.level.or(base.level) }
     }
 
     /// The numbering they give a paragraph, not labelled yet.
     pub(super) fn resolve(self) -> Option<Box<Numbering>> {
         // numId 0 removes numbering.
-        let num = self.num.filter(|id| id != "0")?;
+        let num = self.num.filter(|id| *id != 0)?;
         Some(Box::new(Numbering { num, level: self.level.unwrap_or(0), ..Numbering::default() }))
     }
 }
@@ -183,7 +189,7 @@ impl Definitions {
         // w:nsid are one list to Word: the first.
         let mut by_id: HashMap<String, usize> = HashMap::new();
         let mut by_nsid: HashMap<String, usize> = HashMap::new();
-        let mut nums: BTreeMap<String, Num> = BTreeMap::new();
+        let mut nums: BTreeMap<i32, Num> = BTreeMap::new();
         let mut records = 0usize;
         loop {
             match p.next()? {
@@ -201,7 +207,9 @@ impl Definitions {
                     let num = read_num(&mut p)?;
                     // A list keeps every level, as it is in that list.
                     records += LEVELS + num.overrides.len();
-                    nums.insert(e.attr("numId").unwrap_or_default().to_owned(), num);
+                    if let Some(id) = e.attr("numId").and_then(|v| v.parse().ok()) {
+                        nums.insert(id, num);
+                    }
                 }
                 Event::Eof => break,
                 _ => {}
@@ -224,7 +232,7 @@ impl Definitions {
             .iter()
             .filter_map(|(id, num)| {
                 let counter = *by_id.get(&num.abstract_id)?;
-                Some((id.clone(), List::new(counter, defining(counter)?, num)))
+                Some((*id, List::new(counter, defining(counter)?, num)))
             })
             .collect();
         Ok((Self { lists }, records))
@@ -238,7 +246,14 @@ impl Definitions {
     /// else the first in the styles part. Another style set to that level,
     /// unless based on that one, numbers nothing, and neither do styles
     /// based on it; a paragraph naming the list itself is not held back.
-    pub fn style_numbers(&self, styles: &[Style]) -> HashMap<String, NumberingProperties> {
+    ///
+    /// Every style ends on the document's `defaults`, which Word treats as
+    /// the default paragraph style's own when it picks the one style.
+    pub fn style_numbers(
+        &self,
+        styles: &[Style],
+        defaults: NumberingProperties,
+    ) -> HashMap<String, NumberingProperties> {
         // The first style of an id, as elsewhere.
         let index: HashMap<&str, usize> = styles.iter().enumerate().rev().map(|(k, s)| (s.id.as_str(), k)).collect();
         let chain = |k: usize| {
@@ -246,10 +261,12 @@ impl Definitions {
             std::iter::successors(Some(k), base).take(MAX_BASES)
         };
         let inherited: Vec<NumberingProperties> = (0..styles.len())
-            .map(|k| chain(k).fold(NumberingProperties::default(), |found, b| found.or(&styles[b].numbering)))
+            .map(|k| {
+                chain(k).fold(NumberingProperties::default(), |found, b| found.or(styles[b].numbering)).or(defaults)
+            })
             .collect();
         let own = |k: usize| !styles[k].numbering.is_empty();
-        let list_of = |k: usize| inherited[k].num.as_ref().and_then(|n| self.lists.get(n));
+        let list_of = |k: usize| inherited[k].num.and_then(|n| self.lists.get(&n));
         // The style that numbers at each level of each list.
         let mut owners: HashMap<(usize, usize), usize> = HashMap::new();
         for list in self.lists.values() {
@@ -262,6 +279,10 @@ impl Definitions {
                 }
             }
         }
+        if let Some(list) = defaults.num.and_then(|n| self.lists.get(&n)) {
+            let default = styles.iter().position(|s| s.default).unwrap_or(usize::MAX);
+            owners.entry((list.counter, usize::from(defaults.level.unwrap_or(0)))).or_insert(default);
+        }
         let mut held = vec![false; styles.len()];
         for k in (0..styles.len()).filter(|&k| own(k)) {
             let Some(list) = list_of(k) else { continue };
@@ -270,7 +291,7 @@ impl Definitions {
             held[k] = !chain(k).any(|b| b == owner);
         }
         let mut out = HashMap::new();
-        for (k, mut numbering) in inherited.iter().cloned().enumerate().rev() {
+        for (k, mut numbering) in inherited.iter().copied().enumerate().rev() {
             // The nearest style with numbering properties decides.
             if chain(k).find(|&b| own(b)).is_some_and(|b| held[b]) {
                 numbering.num = None;
@@ -366,6 +387,7 @@ impl List {
             single: definition.single,
             restarts_in_sections: definition.restarts_in_sections,
             formats: std::array::from_fn(|_| OnceCell::new()),
+            rules: std::array::from_fn(|_| OnceCell::new()),
         }
     }
 
@@ -391,6 +413,19 @@ impl List {
             }
         }
         Ok(out)
+    }
+
+    /// How `level` and those above it count.
+    fn rules(&self, level: usize) -> &Rc<[Rule]> {
+        self.rules[level].get_or_init(|| {
+            (0..=level)
+                .map(|l| Rule {
+                    start: self.own_starts[l],
+                    // Nothing is above the first level.
+                    restart: self.levels[l].as_ref().and_then(|v| v.restart).filter(|_| l > 0),
+                })
+                .collect()
+        })
     }
 
     /// A level's format as a change shows it, and as two levels compare:
@@ -447,25 +482,22 @@ struct Counts {
 
 /// Counts the paragraphs of one kind of story, in order.
 struct Counter<'d> {
-    lists: &'d BTreeMap<String, List>,
+    lists: &'d BTreeMap<i32, List>,
     unknown: &'d mut BTreeMap<String, usize>,
     /// Bytes of labels given so far in the document.
     written: &'d mut usize,
     counts: HashMap<usize, Counts>,
-    /// The lists whose `w:startOverride`s have restarted their count.
-    restarted: HashSet<String>,
+    /// The lists whose `w:startOverride`s have restarted their count, and
+    /// the run that began.
+    restarted: HashMap<i32, usize>,
     section: usize,
     /// The runs of lists begun so far.
     runs: usize,
 }
 
 impl<'d> Counter<'d> {
-    fn new(
-        lists: &'d BTreeMap<String, List>,
-        unknown: &'d mut BTreeMap<String, usize>,
-        written: &'d mut usize,
-    ) -> Self {
-        Counter { lists, unknown, written, counts: HashMap::new(), restarted: HashSet::new(), section: 0, runs: 0 }
+    fn new(lists: &'d BTreeMap<i32, List>, unknown: &'d mut BTreeMap<String, usize>, written: &'d mut usize) -> Self {
+        Counter { lists, unknown, written, counts: HashMap::new(), restarted: HashMap::new(), section: 0, runs: 0 }
     }
 
     /// The paragraphs of `blocks`, table cells included, not those in text
@@ -532,6 +564,7 @@ impl<'d> Counter<'d> {
         }
         let values = self.advance(n, list, level);
         n.format = Rc::clone(list.format(level));
+        n.rules = Rc::clone(list.rules(level));
         match list.label(level, &values) {
             Ok(label) => n.label = label,
             Err(format) => self.count_unknown(&format!("number format {format}")),
@@ -558,10 +591,13 @@ impl<'d> Counter<'d> {
             section,
             run: 0,
         });
-        let restarted = list.overridden[level] && self.restarted.insert(n.num.clone());
+        let restarted = list.overridden[level] && !self.restarted.contains_key(&n.num);
         if fresh || restarted {
             self.runs += 1;
             counts.run = self.runs;
+        }
+        if restarted {
+            self.restarted.insert(n.num, self.runs);
         }
         let start = if restarted {
             Some(list.own_starts[level])
@@ -572,6 +608,8 @@ impl<'d> Counter<'d> {
         };
         n.start = start.map(|at| Start { at, list: fresh || restarted });
         n.run = counts.run;
+        n.counter = list.counter;
+        n.restarted = self.restarted.get(&n.num).copied().filter(|_| list.overridden[level]);
         let value = start.unwrap_or_else(|| counts.values[level].map_or(0, |c| c.last).saturating_add(1));
         let mut shown = [0; LEVELS];
         for (above, shown) in shown.iter_mut().enumerate().take(level) {
@@ -594,12 +632,10 @@ impl<'d> Counter<'d> {
     }
 
     /// Counts a paragraph left without its label. What is missing is named
-    /// in the file's own words, so the name is kept short, and the names
-    /// few.
+    /// in the file's own words, so the names are kept few.
     fn count_unknown(&mut self, what: &str) {
-        let what: String = what.chars().take(60).collect();
-        let known = self.unknown.len() < 10 || self.unknown.contains_key(&what);
-        *self.unknown.entry(if known { what } else { "other number formats".to_owned() }).or_default() += 1;
+        let known = self.unknown.len() < 10 || self.unknown.contains_key(what);
+        *self.unknown.entry(if known { what } else { "other number formats" }.to_owned()).or_default() += 1;
     }
 }
 
@@ -722,7 +758,7 @@ fn read_level(p: &mut Parser<'_>, e: &Element) -> Result<Option<(usize, Level)>,
                     "numFmt" if out.format.is_none() => {
                         let name = c.attr("val").unwrap_or("decimal");
                         let pattern = c.attr("format").filter(|_| name == "custom");
-                        out.format = Some(pattern.unwrap_or(name).to_owned());
+                        out.format = Some(pattern.unwrap_or(name).chars().take(MAX_FORMAT).collect());
                     }
                     "lvlRestart" => out.restart = c.attr("val").and_then(|v| v.parse().ok()),
                     "isLgl" => out.legal = is_on(&c),
@@ -801,6 +837,7 @@ fn number(format: &str, n: i64) -> Option<String> {
         "0001, 0002, 0003, ..." => plain(n, |n| format!("{n:04}")),
         "00001, 00002, 00003, ..." => plain(n, |n| format!("{n:05}")),
         "decimalFullWidth" | "decimalFullWidth2" => digits(n, "０１２３４５６７８９"),
+        "hex" if n > 0xFFFF => String::new(),
         "hex" => plain(n, |n| format!("{n:X}")),
         "numberInDash" => plain(n, |n| format!("- {n} -")),
         "upperLetter" => letters(n),
@@ -821,6 +858,7 @@ fn number(format: &str, n: i64) -> Option<String> {
         "koreanDigital" => digits(n, "영일이삼사오육칠팔구"),
         // Word writes a compatibility character for 0 alone.
         "koreanDigital2" if n == 0 => "\u{f9b2}".to_owned(),
+        "koreanDigital2" if n >= 1_000_000 => String::new(),
         "koreanDigital2" => digits(n, "零一二三四五六七八九"),
         "koreanCounting" => counted(n, &KOREAN),
         "koreanLegal" => korean_legal(n),
@@ -835,7 +873,7 @@ fn number(format: &str, n: i64) -> Option<String> {
         "japaneseCounting" => counted(n, &JAPANESE),
         "japaneseLegal" => {
             let units = ['拾', '百', '阡'];
-            counted(n, &Counted { digits: "〇壱弐参四伍六七八九", units, zeros: false, ..LEGAL })
+            counted(n, &Counted { digits: "〇壱弐参四伍六七八九", units, zeros: false, limit: i64::MAX, ..LEGAL })
         }
         _ => return None,
     })
@@ -933,61 +971,75 @@ struct Counted {
     ones: Ones,
     /// Places passed over are said as a zero (一百〇一).
     zeros: bool,
+    /// Word shows nothing from this number up.
+    limit: i64,
 }
 
-/// Which units are said with "one" before them.
+/// Which units are said with "one" before them, as Word 16 has it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ones {
     /// All: 壹拾, 壹佰.
     All,
-    /// All but a ten the number begins with: 十, 一百一十.
-    NotLeadingTen,
-    /// Only ten thousand: 十, 百, 一万.
-    Myriad,
-    /// None: 십, 백, 만.
-    None,
+    /// All but a ten the number begins with: 十, 一百一十, 一十万.
+    Chinese,
+    /// Only ten thousand, and a thousand after it: 十, 百, 千, 一万一千.
+    Japanese,
+    /// Only a thousand after ten thousand (만일천), and a ten after a
+    /// hundred counting ten thousands (백일십만). A one that ends the ten
+    /// thousands goes unsaid, also where Korean needs it: Word writes
+    /// 110000 as 십만, the same as 100000. Seemingly its mistake, followed
+    /// here because the label is what the reader sees.
+    Korean,
 }
 
-const KOREAN: Counted =
-    Counted {
-        digits: "영일이삼사오육칠팔구", units: ['십', '백', '천'], myriad: '만', ones: Ones::None, zeros: false
-    };
+const KOREAN: Counted = Counted {
+    digits: "영일이삼사오육칠팔구",
+    units: ['십', '백', '천'],
+    myriad: '만',
+    ones: Ones::Korean,
+    zeros: false,
+    limit: 1_000_000,
+};
 const JAPANESE: Counted = Counted {
     digits: "〇一二三四五六七八九",
     units: ['十', '百', '千'],
     myriad: '万',
-    ones: Ones::Myriad,
+    ones: Ones::Japanese,
     zeros: false,
+    limit: 1_000_000,
 };
 const CHINESE: Counted = Counted {
     digits: "○一二三四五六七八九",
     units: ['十', '百', '千'],
     myriad: '万',
-    ones: Ones::NotLeadingTen,
+    ones: Ones::Chinese,
     zeros: true,
+    limit: 1_000_000,
 };
-const LEGAL: Counted =
-    Counted {
-        digits: "零壹貳參肆伍陸柒捌玖", units: ['拾', '佰', '仟'], myriad: '萬', ones: Ones::All, zeros: true
-    };
+const LEGAL: Counted = Counted {
+    digits: "零壹貳參肆伍陸柒捌玖",
+    units: ['拾', '佰', '仟'],
+    myriad: '萬',
+    ones: Ones::All,
+    zeros: true,
+    limit: 1_000_000,
+};
 
-/// `n` in `system`; nothing from a million up, as Word shows nothing.
+/// `n` in `system`.
 fn counted(n: i64, system: &Counted) -> String {
     let digit = |d: usize| system.digits.chars().nth(d).unwrap_or_default();
-    let Some(n) = usize::try_from(n).ok().filter(|n| *n < 1_000_000) else { return String::new() };
+    let limit = system.limit.min(i64::from(i32::MAX) + 1);
+    let Some(n) = usize::try_from(n).ok().filter(|_| n < limit) else { return String::new() };
     if n == 0 {
         return digit(0).to_string();
     }
     let mut out = String::new();
-    for (group, myriad) in [(n / 10_000, true), (n % 10_000, false)] {
+    let mut gap = false;
+    for (scale, big) in [(100_000_000, Some('億')), (10_000, Some(system.myriad)), (1, None)] {
+        let group = n / scale % 10_000;
         if group == 0 {
             continue;
         }
-        if myriad && group == 1 && system.ones == Ones::None {
-            out.push(system.myriad);
-            continue;
-        }
-        let mut gap = false;
         for (value, unit) in [(1000, Some(2)), (100, Some(1)), (10, Some(0)), (1, None)] {
             let d = group / value % 10;
             if d == 0 {
@@ -998,19 +1050,20 @@ fn counted(n: i64, system: &Counted) -> String {
                 out.push(digit(0));
             }
             gap = false;
-            let said = match (unit, system.ones) {
-                (None, _) | (_, Ones::All) => true,
-                (Some(unit), Ones::NotLeadingTen) => unit > 0 || !out.is_empty(),
-                (_, Ones::Myriad | Ones::None) => false,
+            let one_is_said = match (system.ones, unit) {
+                (Ones::All, _) | (Ones::Chinese, Some(1 | 2)) | (Ones::Chinese | Ones::Japanese, None) => true,
+                (Ones::Chinese, Some(_)) => big.is_some() || !out.is_empty(),
+                (Ones::Japanese | Ones::Korean, Some(2)) => !out.is_empty(),
+                (Ones::Korean, Some(0)) => big.is_some() && group >= 100,
+                (Ones::Korean, None) => big.is_none(),
+                (Ones::Japanese | Ones::Korean, Some(_)) => false,
             };
-            if d > 1 || said {
+            if d > 1 || one_is_said {
                 out.push(digit(d));
             }
             out.extend(unit.map(|u: usize| system.units[u]));
         }
-        if myriad {
-            out.push(system.myriad);
-        }
+        out.extend(big);
     }
     out
 }
@@ -1022,7 +1075,7 @@ fn korean_legal(n: i64) -> String {
     match usize::try_from(n) {
         Ok(0) => "0".to_owned(),
         Ok(n @ 1..100) => [TENS[n / 10], ONES[n % 10]].concat(),
-        _ => counted(n, &KOREAN),
+        _ => counted(n, &Counted { limit: 10_000_000, ..KOREAN }),
     }
 }
 
@@ -1572,7 +1625,32 @@ mod tests {
             ("upperRoman", 32768, "I"),
             ("upperRoman", i64::MAX, ""),
             ("koreanCounting", 1_234_567, ""),
-            ("koreanCounting", 110_000, "십일만"),
+            // Word's own, though 십일만 is meant.
+            ("koreanCounting", 110_000, "십만"),
+            ("koreanCounting", 11_000, "만일천"),
+            ("koreanCounting", 211_000, "이십만일천"),
+            ("koreanCounting", 120_000, "십이만"),
+            ("koreanLegal", 110_000, "십만"),
+            ("koreanLegal", 1_000_000, "백만"),
+            ("koreanLegal", 1_110_000, "백일십만"),
+            ("koreanLegal", 9_999_999, "구백구십구만구천구백구십구"),
+            ("koreanLegal", 10_000_000, ""),
+            ("japaneseCounting", 11_000, "一万一千"),
+            ("japaneseCounting", 111_111, "十一万一千百十一"),
+            ("japaneseCounting", 1_000_000, ""),
+            ("japaneseLegal", 1_000_000, "壱百萬"),
+            ("japaneseLegal", 110_000_000, "壱億壱阡萬"),
+            ("japaneseLegal", i64::from(i32::MAX), "弐拾壱億四阡七百四拾八萬参阡六百四拾七"),
+            ("japaneseLegal", i64::from(i32::MAX) + 1, ""),
+            ("chineseCountingThousand", 100_000, "一十万"),
+            ("chineseCountingThousand", 101_000, "一十万〇一千"),
+            ("chineseCountingThousand", 110_000, "一十一万"),
+            ("taiwaneseCountingThousand", 100_000, "一十萬"),
+            ("ideographLegalTraditional", 101_000, "壹拾萬零壹仟"),
+            ("hex", 0xFFFF, "FFFF"),
+            ("hex", 0x1_0000, ""),
+            ("koreanDigital2", 999_999, "九九九九九九"),
+            ("koreanDigital2", 1_000_000, ""),
             ("001, 002, 003, ...", 7, "007"),
             ("001, 002, 003, ...", 1000, "1000"),
         ] {

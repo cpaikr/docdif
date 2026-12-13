@@ -7,8 +7,8 @@ use docdif::docx::diff::{AlignMode, Change, CompareOptions, Comparison, Kind, Pl
 use docdif::docx::model::{Block, Cell, Document, Paragraph, Row as TableRow, Table, View};
 use docdif::docx::read_bytes;
 use docdif_fixtures::{
-    DEFAULT_PAGE, HeaderType as Slot, RawDocument, clause_lists, field_runs, numbered, numbered_document, paragraph,
-    picture_run, png, run as text_run, styled, table, text_box_run, with_headings,
+    DEFAULT_PAGE, HeaderType as Slot, RawDocument, clause_lists, field_runs, list_level, numbered, numbered_document,
+    paragraph, picture_run, png, run as text_run, styled, table, text_box_run, with_headings,
 };
 use std::fmt::Write as _;
 
@@ -647,6 +647,153 @@ fn a_restart_is_listed_unless_the_paragraph_the_list_began_with_went_away() {
     }
 }
 
+/// What a comparison lists: each change's kind and label on both sides.
+fn listed(result: &Comparison) -> Vec<(Kind, String, String)> {
+    let shown = |p: &Option<Place>| p.as_ref().and_then(|p| p.label.clone()).unwrap_or_default();
+    result.changes.iter().map(|c| (c.kind, shown(&c.base), shown(&c.other))).collect()
+}
+
+/// Paragraphs `(w:num, letter)` at the first level, each letter a text of
+/// its own; a blank letter is a blank paragraph.
+fn listing(all: &[(u32, &str)]) -> Document {
+    let text = |letter: &str| {
+        if letter.is_empty() { String::new() } else { ["one", "two", "six"].map(|w| format!("{letter}{w}")).join(" ") }
+    };
+    agreement(&all.iter().map(|(num, letter)| numbered(*num, 0, &text(letter))).collect::<Vec<_>>())
+}
+
+/// The changes between two listings, checked both ways round.
+fn between(base: &[(u32, &str)], other: &[(u32, &str)]) -> (Vec<(Kind, String, String)>, usize) {
+    let (a, b) = (listing(base), listing(other));
+    let (result, back) = (run(&a, &b), run(&b, &a));
+    let mut mirrored: Vec<_> = listed(&back).into_iter().map(|(kind, x, y)| (kind, y, x)).collect();
+    let mut forward = listed(&result);
+    mirrored.sort_by_key(|c| format!("{c:?}"));
+    forward.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(forward, mirrored);
+    assert_eq!(result.summary.computed, back.summary.computed);
+    (listed(&result), result.summary.computed)
+}
+
+fn change(kind: Kind, base: &str, other: &str) -> (Kind, String, String) {
+    (kind, base.to_owned(), other.to_owned())
+}
+
+#[test]
+fn a_restart_is_listed_though_the_paragraph_the_list_began_with_changed() {
+    // w:num 2 restarts the list w:num 1 counts in.
+    let restarted = [(1, "a"), (1, "b"), (2, "c"), (2, "d")];
+    let (changes, computed) = between(&restarted, &[(1, "x"), (1, "a"), (1, "b"), (1, "c"), (1, "d")]);
+    assert_eq!(changes, [change(Kind::Paragraph, "", "제1조"), change(Kind::Numbering, "제1조", "제4조")]);
+    assert_eq!(computed, 3);
+    let (changes, computed) = between(&[(1, "a"), (1, "b"), (1, "c"), (1, "d")], &[(1, "b"), (2, "c"), (2, "d")]);
+    assert_eq!(changes, [change(Kind::Paragraph, "제1조", ""), change(Kind::Numbering, "제3조", "제1조")]);
+    assert_eq!(computed, 2);
+    // The list begins with a blank paragraph, which is not compared.
+    let (changes, computed) = between(&[(1, ""), (1, "c"), (1, "d")], &[(1, ""), (2, "c"), (2, "d")]);
+    assert_eq!(changes, [change(Kind::Numbering, "제2조", "제1조")]);
+    assert_eq!(computed, 1);
+    // The blank paragraph itself restarts the list: the next one shows it.
+    let (changes, _) = between(&[(1, "a"), (1, ""), (1, "c"), (1, "d")], &[(1, "a"), (2, ""), (1, "c"), (1, "d")]);
+    assert_eq!(changes, [change(Kind::Numbering, "제3조", "제2조")]);
+    // A restart used up by a paragraph put in before it is no edit.
+    let (changes, _) = between(&[(1, "a"), (2, "b")], &[(2, "x"), (1, "a"), (2, "b")]);
+    assert_eq!(changes, [change(Kind::Paragraph, "", "제1조")]);
+}
+
+#[test]
+fn a_paragraph_put_in_another_list_is_listed_and_the_rest_are_computed() {
+    // Two lists of one format.
+    let base = [(1, "a"), (1, "b"), (4, "c"), (4, "d"), (4, "e")];
+    let (changes, computed) = between(&base, &[(1, "a"), (1, "b"), (4, "c"), (1, "d"), (4, "e")]);
+    assert_eq!(changes, [change(Kind::Numbering, "제2조", "제3조")]);
+    assert_eq!(computed, 1);
+    // The second list joined to the first: at its first paragraph.
+    let (changes, computed) = between(&base, &[(1, "a"), (1, "b"), (1, "c"), (1, "d"), (1, "e")]);
+    assert_eq!(changes, [change(Kind::Numbering, "제1조", "제3조")]);
+    assert_eq!(computed, 2);
+    // The first paragraph of the first list taken into the second, where it
+    // is the first again: the next one shows it.
+    let (changes, computed) = between(&base, &[(4, "a"), (1, "b"), (4, "c"), (4, "d"), (4, "e")]);
+    assert_eq!(changes, [change(Kind::Numbering, "제2조", "제1조")]);
+    assert_eq!(computed, 3);
+}
+
+#[test]
+fn a_changed_counting_rule_is_listed_where_it_first_shows() {
+    let blocks: String = [
+        numbered(1, 0, "Loans of volumes"),
+        numbered(1, 1, CLAUSES[0]),
+        numbered(1, 1, CLAUSES[1]),
+        numbered(1, 0, "Fees and taxes"),
+        numbered(1, 1, CLAUSES[2]),
+        numbered(1, 1, CLAUSES[3]),
+    ]
+    .concat();
+    let with = |from: &str, to: &str| {
+        let lists = clause_lists();
+        assert!(lists.contains(from));
+        read(&numbered_document(&blocks).numbering(&lists.replace(from, to)), View::Accept)
+    };
+    let base = with("", "");
+    let level = list_level(1, "decimal", "%1.%2");
+    let start = r#"<w:start w:val="1"/>"#;
+    assert!(level.contains(start));
+    let compared = |other: &Document| {
+        let (result, back) = (run(&base, other), run(other, &base));
+        assert_eq!(result.changes.len(), back.changes.len());
+        assert_eq!(result.summary.computed, back.summary.computed);
+        result
+    };
+
+    // Clauses go on counting through the articles.
+    let other = with(&level, &level.replace(start, &format!(r#"{start}<w:lvlRestart w:val="0"/>"#)));
+    let result = compared(&other);
+    assert_eq!(listed(&result), [change(Kind::Numbering, "2.1", "2.3")]);
+    assert_eq!(result.summary.computed, 1);
+    assert!(result.changes[0].other.as_ref().unwrap().numbering.as_ref().unwrap().contains("never restarts"));
+
+    // Clauses start at 5, in each article.
+    let result = compared(&with(&level, &level.replace(start, r#"<w:start w:val="5"/>"#)));
+    assert_eq!(listed(&result), [change(Kind::Numbering, "1.1", "1.5")]);
+    assert_eq!(result.summary.computed, 3);
+
+    // Articles start at 3, which the clauses only show.
+    let article = list_level(0, "decimal", "제%1조");
+    let result = compared(&with(&article, &article.replace(start, r#"<w:start w:val="3"/>"#)));
+    assert_eq!(listed(&result), [change(Kind::Numbering, "제1조", "제3조")]);
+    assert_eq!(result.summary.computed, 5);
+}
+
+#[test]
+fn a_numbered_paragraph_made_a_line_of_another_is_listed() {
+    let line = |p: &str| p.replace("BREAK", "</w:t><w:br/><w:t>");
+    let apart = [numbered(1, 0, "First item"), numbered(1, 0, "Second item")].concat();
+    let joined = line(&numbered(1, 0, "First itemBREAKSecond item"));
+    let cell = |inside: &str| {
+        agreement(&[format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>{inside}</w:tc></w:tr></w:tbl>"#
+        )])
+    };
+    let boxed = |inside: &str| {
+        let anchor = text_box_run("BOX").replace(&paragraph("BOX"), inside);
+        agreement(&[paragraph(CLAUSES[0]).replace("</w:p>", &format!("{anchor}</w:p>"))])
+    };
+    for (base, other, id) in [
+        (cell(&apart), cell(&joined), "body:t1:t1:r1-1c1-1:numbering"),
+        (boxed(&apart), boxed(&joined), "body:p1:p1:x1-1:numbering"),
+    ] {
+        for result in [run(&base, &other), run(&other, &base)] {
+            let ids: Vec<&str> = result.changes.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids, [id]);
+            assert_eq!(result.summary.computed, 0);
+        }
+    }
+    // Two lines neither of which is numbered are a difference of no text.
+    let plain = [paragraph("First item"), paragraph("Second item")].concat();
+    assert!(run(&cell(&plain), &cell(&line(&paragraph("First itemBREAKSecond item")))).changes.is_empty());
+}
+
 #[test]
 fn numbering_in_cells_notes_and_text_boxes_is_compared() {
     let cell = |p: &str| format!("<w:tc>{p}</w:tc>");
@@ -667,6 +814,14 @@ fn numbering_in_cells_notes_and_text_boxes_is_compared() {
     let result = run(&base, &other);
     assert_eq!(rows(&result), [row("body:t1:t1:r2-", Kind::Table, Status::OnlyBase, Some("t1r2"), None)]);
     assert_eq!(result.summary.computed, 1);
+    // The list goes on below the table, which loses the row it began with.
+    let below = [numbered(3, 0, CLAUSES[3]), numbered(3, 0, CLAUSES[4])].concat();
+    let result = run(
+        &agreement(&[grid(&[(3, "", CLAUSES[0]), (3, "", CLAUSES[1])]), below.clone()]),
+        &agreement(&[grid(&[(3, "", CLAUSES[1])]), below]),
+    );
+    assert_eq!(rows(&result), [row("body:t1:t1:r1-", Kind::Table, Status::OnlyBase, Some("t1r1"), None)]);
+    assert_eq!(result.summary.computed, 3);
     let other = agreement(&[grid(&[(3, "", CLAUSES[0]), (1, "", CLAUSES[1]), (3, "", CLAUSES[2])])]);
     let result = run(&base, &other);
     assert_eq!(
@@ -729,12 +884,29 @@ enum Gen {
     Fielded(Vec<usize>, usize),
     /// A paragraph in a list, by its place among `PLACES`.
     Numbered(Vec<usize>, usize),
+    /// A blank one, which counts but is not compared.
+    Blank(usize),
 }
 
 const COLOURS: [[u8; 3]; 3] = [[200, 40, 40], [40, 200, 40], [40, 40, 200]];
 
-/// Lists of `clause_lists` and levels in them.
-const PLACES: [(u32, u8); 7] = [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (3, 0), (4, 0)];
+/// Lists of `gen_lists` and levels in them.
+const PLACES: [(u32, u8); 9] = [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (3, 0), (4, 0), (5, 0), (5, 1)];
+
+/// `clause_lists`, and one that restarts the first list's articles at 5 and
+/// its clauses at 3.
+fn gen_lists() -> String {
+    let start = |level: u8, at: u32| {
+        format!(r#"<w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{at}"/></w:lvlOverride>"#)
+    };
+    let num = format!(r#"<w:num w:numId="5"><w:abstractNumId w:val="0"/>{}{}</w:num>"#, start(0, 5), start(1, 3));
+    clause_lists() + &num
+}
+
+fn gen_numbered(place: usize, text: &str) -> String {
+    let (num, level) = PLACES[place % PLACES.len()];
+    numbered(num, level, text)
+}
 
 fn words(ws: &[usize]) -> String {
     ws.iter().map(|&w| WORDS[w % WORDS.len()]).collect::<Vec<_>>().join(" ")
@@ -766,10 +938,8 @@ fn xml(blocks: &[Gen]) -> (String, Vec<String>) {
             Gen::Fielded(ws, n) => {
                 format!("<w:p>{}{}</w:p>", text_run(&words(ws)), field_runs(r"REF _Ref1 \h", &n.to_string()))
             }
-            Gen::Numbered(ws, place) => {
-                let (num, level) = PLACES[place % PLACES.len()];
-                numbered(num, level, &words(ws))
-            }
+            Gen::Numbered(ws, place) => gen_numbered(*place, &words(ws)),
+            Gen::Blank(place) => gen_numbered(*place, ""),
             Gen::Heading(ws) => styled("Heading2", &format!("{} {}", ws.len(), words(ws))),
             Gen::Table(rows) => {
                 let texts: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| words(c)).collect()).collect();
@@ -798,6 +968,7 @@ fn gen_block() -> impl Strategy<Value = Gen> {
         1 => (gen_words(), gen_words()).prop_map(|(a, b)| Gen::Boxed(a, b)),
         1 => (gen_words(), 0..4usize).prop_map(|(a, n)| Gen::Fielded(a, n)),
         4 => (gen_words(), 0..PLACES.len()).prop_map(|(a, n)| Gen::Numbered(a, n)),
+        2 => (0..PLACES.len()).prop_map(Gen::Blank),
     ]
 }
 
@@ -848,6 +1019,7 @@ fn apply(blocks: &[Gen], edits: &[Edit]) -> Vec<Gen> {
                     let len = ws.len();
                     ws[k % len] = *w;
                 }
+                Gen::Blank(_) => {}
                 Gen::Table(rows) => {
                     let cells: Vec<&mut Vec<usize>> = rows.iter_mut().flatten().collect();
                     let len = cells.len();
@@ -870,7 +1042,7 @@ fn apply(blocks: &[Gen], edits: &[Edit]) -> Vec<Gen> {
             }
             Edit::Object(at, w) if n > 0 => match &mut out[at % n] {
                 Gen::Noted(_, inner) | Gen::Boxed(_, inner) => inner[0] = *w,
-                Gen::Pictured(_, x) | Gen::Fielded(_, x) | Gen::Numbered(_, x) => *x = *w,
+                Gen::Pictured(_, x) | Gen::Fielded(_, x) | Gen::Numbered(_, x) | Gen::Blank(x) => *x = *w,
                 _ => {}
             },
             _ => {}
@@ -902,6 +1074,7 @@ fn doc(blocks: &[Gen], outside: &Outside) -> Document {
     };
     // Headings are numbered too.
     let mut d = numbered_document(&body)
+        .numbering(&gen_lists())
         .section(&page)
         .footnotes(&docdif_fixtures::notes_xml("footnote", &notes))
         .header(Slot::Default, &paragraph(&words(&outside.header)));
@@ -967,8 +1140,9 @@ proptest! {
         let d = doc(&blocks, &outside);
         let result = run(&d, &d);
         prop_assert!(result.changes.is_empty(), "{:#?}", result.changes);
-        // Generated paragraphs are never blank, so every block pairs with itself.
-        prop_assert_eq!(result.summary.blocks.same, d.body.len());
+        // Every block that is compared pairs with itself.
+        let blank = blocks.iter().filter(|b| matches!(b, Gen::Blank(_))).count();
+        prop_assert_eq!(result.summary.blocks.same, d.body.len() - blank);
         prop_assert_eq!(result.summary.computed, 0);
     }
 
@@ -989,5 +1163,31 @@ proptest! {
         forward.sort_by_key(key);
         backward.sort_by_key(key);
         prop_assert_eq!(forward, backward);
+    }
+    #[test]
+    fn paragraphs_added_and_removed_change_no_numbering(
+        // Each with its place, and whether it is in both files, or one.
+        all in prop::collection::vec((0..PLACES.len(), 0..6usize, any::<bool>()), 0..14),
+    ) {
+        let side = |without: usize| {
+            let kept = all.iter().enumerate().filter(|(_, (_, fate, _))| *fate != without);
+            let blocks = kept.filter_map(|(k, (place, fate, blank))| {
+                // Blank ones are only removed: one put in for another that
+                // is gone is that one, numbered otherwise.
+                let text = match (blank, fate) {
+                    (true, 0) => return None,
+                    (true, _) => String::new(),
+                    (false, _) => ["one", "two", "six"].map(|w| format!("{w}{k}")).join(" "),
+                };
+                Some(gen_numbered(*place, &text))
+            });
+            let body: String = blocks.collect();
+            read(&numbered_document(&body).numbering(&gen_lists()), View::Accept)
+        };
+        // Fate 0 is only in the other file, 1 only in the base, else both.
+        let result = run(&side(0), &side(1));
+        let expected = all.iter().filter(|(_, fate, blank)| *fate < 2 && !blank).count();
+        prop_assert!(result.changes.iter().all(|c| c.kind == Kind::Paragraph), "{:#?}", result.changes);
+        prop_assert_eq!(result.changes.len(), expected);
     }
 }

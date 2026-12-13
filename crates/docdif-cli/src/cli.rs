@@ -73,7 +73,7 @@ pub enum Kind {
     Textbox,
     /// A section's page setup, or a section inserted or deleted.
     Section,
-    /// A paired paragraph's list level, number format, or restart, or
+    /// A paired paragraph's list, list level, number format, or restart, or
     /// numbering added or removed.
     Numbering,
 }
@@ -195,8 +195,8 @@ Reading the result:
   default, first, even), picture (by image: its bytes' hash, or a linked
   picture's target), textbox (paired through its anchoring paragraph),
   section (page size, orientation, margins, columns), and numbering (a
-  paired paragraph's list level, number format, or restart, or numbering
-  added or removed; numbering on each side gives the label, level, and
+  paired paragraph's list, list level, number format, start, or restart,
+  or numbering added or removed; numbering on each side gives the label, level, and
   format). label on a side is the list label Word shows at that paragraph
   or cell; one that differs only because of the paragraphs before it, as
   after an inserted clause, is counted in summary.computed, not listed.

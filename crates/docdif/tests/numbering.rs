@@ -351,6 +351,98 @@ fn hidden_paragraphs_and_lone_section_breaks_do_not_count() {
 }
 
 #[test]
+fn a_style_hides_text_as_its_own_property_does() {
+    let character = |id: &str, based_on: &str, rpr: &str| {
+        format!(
+            r#"<w:style w:type="character" w:styleId="{id}"><w:name w:val="{id}"/><w:basedOn w:val="{based_on}"/><w:rPr>{rpr}</w:rPr></w:style>"#
+        )
+    };
+    let hiding = |id: &str, based_on: &str, rpr: &str| {
+        style(id, based_on, "").replace("</w:pPr>", &format!("</w:pPr><w:rPr>{rpr}</w:rPr>"))
+    };
+    let (hide, show) = ("<w:vanish/>", r#"<w:vanish w:val="0"/>"#);
+    let styles = [
+        hiding("Hidden", "Normal", hide),
+        hiding("Kid", "Hidden", ""),
+        hiding("Shown", "Hidden", show),
+        character("HiddenText", "", hide),
+        character("KidText", "HiddenText", ""),
+    ]
+    .concat();
+    let numbering = [decimals(), num(1, 0, "")].concat();
+    // A paragraph of a style, its run and its mark with one property more.
+    let of = |id: &str, rpr: &str| {
+        let p = in_style(id, &num_pr(1, 0));
+        let rpr = format!("<w:rPr>{rpr}</w:rPr>");
+        p.replace("</w:pPr>", &format!("{rpr}</w:pPr>")).replace("<w:r>", &format!("<w:r>{rpr}"))
+    };
+    let (text, kid) = (r#"<w:rStyle w:val="HiddenText"/>"#, r#"<w:rStyle w:val="KidText"/>"#);
+    for (paragraph, counts) in [
+        (of("Hidden", ""), false),
+        (of("Kid", ""), false),
+        (of("Shown", ""), true),
+        (of("Hidden", show), true),
+        (of("Normal", text), false),
+        (of("Normal", kid), false),
+        (of("Normal", &format!("{text}{show}")), true),
+        // Two styles that hide it show it: the property toggles.
+        (of("Hidden", text), true),
+        (of("Hidden", &format!("{text}{hide}")), false),
+        // A paragraph style is no character style.
+        (of("Normal", r#"<w:rStyle w:val="Hidden"/>"#), true),
+        // Its mark is in sight.
+        (item("x").replace("<w:r>", &format!("<w:r><w:rPr>{text}</w:rPr>")), true),
+    ] {
+        let found = labels(&[item("a"), paragraph.clone(), item("b")].concat(), &numbering, &styles);
+        let expected = if counts { ["1", "2", "3"] } else { ["1", "", "2"] };
+        assert_eq!(found, expected, "{paragraph}");
+    }
+}
+
+#[test]
+fn an_unknown_style_is_the_default_one_and_the_defaults_number_too() {
+    let numbering = [decimals(), num(1, 0, "")].concat();
+    let normal = |properties: &str| {
+        format!(
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr>{properties}</w:pPr></w:style>"#
+        )
+    };
+    // With a default style of their own.
+    let found = |body: &str, styles: &str| -> Vec<String> {
+        let doc = read(&RawDocument::new(body).numbering(&numbering).styles(styles), View::Accept);
+        doc.paragraphs().map(|p| p.label().to_owned()).collect()
+    };
+    let own = r#"<w:style w:type="paragraph" w:styleId="Own"><w:name w:val="Own"/></w:style>"#;
+    let body = [in_style("Normal", ""), in_style("Gone", ""), in_style("Own", ""), in_style("Normal", "")].concat();
+    assert_eq!(found(&body, &[&normal(&num_pr(1, 0)), own].concat()), ["1", "2", "", "3"]);
+
+    let defaults =
+        format!("<w:docDefaults><w:pPrDefault><w:pPr>{}</w:pPr></w:pPrDefault></w:docDefaults>", num_pr(1, 0));
+    let level = r#"<w:numPr><w:ilvl w:val="1"/></w:numPr>"#;
+    let styles = [
+        defaults.as_str(),
+        &normal(""),
+        &style("Off", "Normal", NO_LIST),
+        &style("Deep", "Normal", level),
+        // The default style has the list's level already.
+        &style("Same", "Deep", &num_pr(1, 0)).replace(r#"<w:basedOn w:val="Deep"/>"#, ""),
+    ]
+    .concat();
+    let body = [
+        "<w:p/>".to_owned(),
+        in_style("Gone", ""),
+        in_style("Off", ""),
+        in_style("Deep", ""),
+        in_style("Same", ""),
+        in_style("Normal", NO_LIST),
+        in_style("Normal", level),
+        in_style("Normal", ""),
+    ]
+    .concat();
+    assert_eq!(found(&body, &styles), ["1", "2", "", "2.1", "", "", "2.2", "3"]);
+}
+
+#[test]
 fn a_list_may_restart_in_each_section() {
     let restarting = decimals().replace("<w:abstractNum ", r#"<w:abstractNum xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" w15:restartNumberingAfterBreak="1" "#);
     let end = format!("<w:p><w:pPr><w:sectPr>{PAGE}</w:sectPr></w:pPr></w:p>");
@@ -442,7 +534,7 @@ fn a_paragraph_carries_its_level_format_and_start() {
         all_paragraphs(&doc.body).into_iter().find(|p| p.text.starts_with(text)).unwrap()
     };
     let fees = find("Fees").numbering.as_deref().unwrap();
-    assert_eq!((fees.num.as_str(), fees.level, fees.label.as_str(), fees.start), ("1", 0, "제2조", None));
+    assert_eq!((fees.num, fees.level, fees.label.as_str(), fees.start), (1, 0, "제2조", None));
     let pays = find("The library pays").numbering.as_deref().unwrap();
     assert_eq!(pays.start, Some(Start { at: 1, list: false }));
     assert_eq!(pays.describe(), r#"2.1 (level 2, "%1.%2" decimal, decimal)"#);
@@ -488,4 +580,22 @@ fn work_on_hostile_lists_is_bounded() {
     ]
     .concat();
     assert_eq!(labels(&sequence("1:0 1:200"), &odd, ""), ["x".repeat(31), String::new()]);
+}
+
+#[test]
+fn long_names_are_not_copied_for_each_paragraph() {
+    // A number format's name is kept short, though each %1 and each w:num
+    // repeats it.
+    let name = "x".repeat(300_000);
+    let numbering = list(&[lvl(0, &name, &"%1".repeat(31))]);
+    let doc = read(&RawDocument::new(&sequence(&"1:0 ".repeat(50))).numbering(&numbering), View::Accept);
+    assert!(doc.paragraphs().all(|p| p.numbering.as_ref().unwrap().format.len() < 1500));
+    let warnings = doc.warnings("x.docx");
+    assert!(warnings[0].message.len() < 200, "{}", warnings[0].message);
+    // A w:numId is a number: a long text, which every paragraph of a style
+    // would hold, is none.
+    let styles =
+        style("Long", "Normal", &num_pr(1, 0)).replace(r#"w:numId w:val="1""#, &format!(r#"w:numId w:val="{name}""#));
+    let numbering = [decimals(), num(1, 0, "")].concat().replace(r#"w:numId="1""#, &format!(r#"w:numId="{name}""#));
+    assert_eq!(labels(&in_style("Long", ""), &numbering, &styles), [""]);
 }

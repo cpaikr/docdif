@@ -51,12 +51,15 @@ import zlib
 from pathlib import Path
 from urllib.parse import quote
 
+# python -I leaves the script's folder off the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import word_app  # noqa: E402
+from word_app import WD_DO_NOT_SAVE  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "fixtures" / "word"
 
 WD_FORMAT_XML_DOCUMENT = 12
-WD_ALERTS_NONE = 0
-WD_DO_NOT_SAVE = 0
 WD_RDI_ALL = 99
 WD_STORY_END = 6
 WD_PARAGRAPH = 4
@@ -603,6 +606,7 @@ def leaks(label: str, data: bytes, needles: dict[str, str]) -> list[str]:
 def main(names: list[str]) -> int:
     import win32com.client as win32
 
+    word_app.utf8_output()
     # A neutral folder: Word records the folder a document was saved in.
     work = Path(tempfile.mkdtemp(prefix="w", dir=os.environ.get("SystemDrive", "C:") + "\\"))
     try:
@@ -651,8 +655,6 @@ def save(app, saved: Path, notes: list[str]) -> None:
         doc.RemovePersonalInformation = True
         doc.SaveAs2(str(saved), WD_FORMAT_XML_DOCUMENT)
     finally:
-        # Close only the document this script made: Word runs one instance,
-        # which may hold the user's own documents.
         doc.Close(WD_DO_NOT_SAVE)
 
 
@@ -661,7 +663,7 @@ def write(win32, work: Path, names: list[str]) -> int:
     # registry when it is set and again when Word quits.
     user_info = office_user_info()
     before = word_pids()
-    app = win32.DispatchEx("Word.Application")
+    app, session = word_app.start(win32)
     ours = word_pids() - before
     name = (user_info or {}).get("UserName")
     signers = [str(name[0])] if name else []
@@ -669,17 +671,14 @@ def write(win32, work: Path, names: list[str]) -> int:
     outputs = [work / name for name in names or DOCUMENTS]
     still_running: set[int] = set()
     try:
-        app.Visible = False
-        app.DisplayAlerts = WD_ALERTS_NONE
         signers.append(str(app.UserName))
         for saved in outputs:
             save(app, saved, notes)
     finally:
         try:
-            # Quit only an instance this script alone was using.
-            if app.Documents.Count == 0:
-                app.Quit(WD_DO_NOT_SAVE)
-                del app
+            quitting = word_app.finish(app, session, work)
+            del app
+            if quitting:
                 still_running = wait_for_exit(ours)
         finally:
             # Restored even so: a Word still running may write its user

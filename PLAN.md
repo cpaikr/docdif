@@ -176,7 +176,8 @@ program (`word.rs` with its script): converting a rejected input.
 - **Numbering:** a paragraph's label is shown with every change in it. A
   label that differs only because paragraphs were inserted above is
   computed. A paired paragraph whose level, number format, or label text
-  changed, where a list begins or restarts on one side only, or that is
+  changed, that was put in another list, that restarts its list on one
+  side only, whose level starts or restarts by another rule, or that is
   numbered on one side only is a `numbering` change. It is a kind of its
   own, beside any `text` change of the same paragraph, so `text` still
   means the words changed and `--kind` can pick either.

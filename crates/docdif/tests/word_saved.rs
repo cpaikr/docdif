@@ -88,7 +88,7 @@ fn numbering_is_direct_and_headings_come_from_styles() {
     let doc = read("word-saved.docx", View::Accept);
     let numbered: Vec<&Numbering> = doc.paragraphs().filter_map(|p| p.numbering.as_deref()).collect();
     assert_eq!(numbered.len(), 9);
-    assert!(numbered.iter().all(|n| n.num == "1"));
+    assert!(numbered.iter().all(|n| n.num == 1));
     assert_eq!(numbered.iter().filter(|n| n.level == 0).count(), 3);
     assert_eq!(numbered.iter().filter(|n| n.level == 1).count(), 6);
     let levels: Vec<u8> = doc.paragraphs().filter_map(|p| p.outline).collect();
@@ -186,7 +186,7 @@ fn accepting_every_change_joins_moves_and_inserts() {
     let pays = paragraph(&doc, "The library pays");
     assert_eq!(pays.text, joined);
     let numbering = pays.numbering.as_deref().unwrap();
-    assert_eq!((numbering.num.as_str(), numbering.level), ("1", 1));
+    assert_eq!((numbering.num, numbering.level), (1, 1));
 
     // The moved paragraph stands above the term paragraph, and the
     // paragraph it left is gone with its mark.
