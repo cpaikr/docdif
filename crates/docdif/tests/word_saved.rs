@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 use docdif::docx::diff::{CompareOptions, compare};
 use docdif::docx::model::{
-    Block, Document, HeaderType, Image, Location, Numbering, Paragraph, RevisionKind, Table, View, all_paragraphs,
+    Block, Document, Emphasis, HeaderType, Image, Location, Look, Numbering, Paragraph, RevisionKind, Table, View,
+    all_paragraphs,
 };
 use docdif::docx::read_path;
 
@@ -171,9 +172,27 @@ fn the_tracked_fixture_holds_each_kind_of_revision() {
 #[test]
 fn rejecting_every_change_gives_back_the_saved_document() {
     let saved = read("word-saved.docx", View::Accept);
-    let rejected = read("word-tracked.docx", View::Reject);
+    let mut rejected = read("word-tracked.docx", View::Reject);
+    // Word writes the list's own indent into the old properties of the
+    // paragraph whose mark was deleted.
+    let pays = rejected.body.iter_mut().find_map(|b| match b {
+        Block::Paragraph(p) if p.text.starts_with("The library pays") => Some(p),
+        _ => None,
+    });
+    assert_eq!(std::mem::take(&mut pays.unwrap().indent), 992);
     assert_eq!(rejected.body, saved.body);
     assert_eq!(rejected.sections.len(), 2);
+}
+
+#[test]
+fn bold_set_as_a_tracked_change_follows_the_view() {
+    let emphasis = |view| {
+        let doc = read("word-tracked.docx", view);
+        doc.paragraphs().find(|p| p.text == "Scope of work").unwrap().emphasis.clone()
+    };
+    assert!(emphasis(View::Reject).is_empty());
+    let bold = Look { bold: true, ..Look::default() };
+    assert_eq!(emphasis(View::Accept), [Emphasis { range: 0..13, look: bold }]);
 }
 
 #[test]

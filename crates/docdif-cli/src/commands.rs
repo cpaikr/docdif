@@ -4,13 +4,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use docdif::docx::diff::{self, AlignMode, CompareOptions};
+use docdif::docx::html;
 use docdif::docx::model::{Document, View};
 use docdif::docx::views::{self, TextFilter};
 use docdif::format::Format as FileFormat;
 use docdif::{Error, ErrorCode};
 use serde_json::{Value, json};
 
-use crate::cli::{Align, Command, Format, Kind, Revisions};
+use crate::cli::{Align, Command, CompareFormat, Format, Kind, Revisions};
 use crate::envelope::{CONTRACT_VERSION, Failure, Warning};
 
 pub enum Output {
@@ -146,6 +147,11 @@ pub fn run(command: Command) -> Result<Output, Failure> {
             output,
             force,
         } => {
+            if format == CompareFormat::Html && output.is_none() {
+                return Err(Error::new(ErrorCode::InvalidArgument, "--format html needs -o FILE")
+                    .with_hint("for example: docdif compare a.docx b.docx --format html -o report.html")
+                    .into());
+            }
             if let Some(path) = &output {
                 check_output(path, &[&base, &other], force)?;
             }
@@ -162,7 +168,9 @@ pub fn run(command: Command) -> Result<Output, Failure> {
             let (wa, wb) = (wa.into_iter().map(side("base")), wb.into_iter().map(side("other")));
             let options = CompareOptions {
                 kinds: kind.into_iter().map(kind_of).collect(),
-                limit,
+                // The report shows every change: its reader could not tell
+                // that a limit left some out.
+                limit: if format == CompareFormat::Html { 0 } else { limit },
                 all,
                 align: match align {
                     Align::Content => AlignMode::Content,
@@ -194,8 +202,15 @@ pub fn run(command: Command) -> Result<Output, Failure> {
                 r.extend(c);
             }
             let document = match format {
-                Format::Json => Output::Json { result: result.clone(), warnings: warnings.clone() },
-                Format::Text => Output::Text(with_warnings(views::compare_listing(&comparison), &warnings)),
+                CompareFormat::Json => Output::Json { result: result.clone(), warnings: warnings.clone() },
+                CompareFormat::Text => Output::Text(with_warnings(views::compare_listing(&comparison), &warnings)),
+                CompareFormat::Html => {
+                    let shown: Vec<(String, String)> =
+                        warnings.iter().map(|w| (w.code.clone(), w.message.clone())).collect();
+                    let report =
+                        html::Report { base: &file_label(&base), other: &file_label(&other), warnings: &shown };
+                    Output::Text(html::render(&comparison, &a, &b, &report))
+                }
             };
             let Some(path) = output else { return Ok(document) };
             let text = match document {
@@ -259,26 +274,79 @@ fn already_exists(path: &Path) -> Failure {
         .into()
 }
 
-/// Writes the output file. Without `--force` the file is created only if
-/// it is still absent when written: `check_output` ran before the
-/// comparison, and another process may have made the file since.
+/// Writes the output file. A failure leaves what was there and nothing
+/// else. Without `--force` a file that exists by then is kept too:
+/// `check_output` ran before the comparison, and another process may have
+/// made it since.
 fn write_output(path: &Path, text: &str, force: bool) -> Result<(), Failure> {
     use std::io::Write as _;
-    let io =
-        |e: std::io::Error| Failure::from(Error::new(ErrorCode::IoError, format!("writing {}: {e}", path.display())));
-    if force {
-        return std::fs::write(path, text).map_err(io);
+    replace(path, force, |file| file.write_all(text.as_bytes())).map_err(|e| {
+        if !force && e.kind() == std::io::ErrorKind::AlreadyExists {
+            already_exists(path)
+        } else {
+            Error::new(ErrorCode::IoError, format!("writing {}: {e}", path.display())).into()
+        }
+    })
+}
+
+/// Puts what `write` writes at `path`, all of it or nothing: a new file is
+/// written beside its place and moved there once whole.
+fn replace(
+    path: &Path,
+    force: bool,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if force && (path.exists() || path.is_symlink()) {
+        return overwrite(path, write);
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { already_exists(path) } else { io(e) })?;
-    file.write_all(text.as_bytes()).map_err(io)
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".docdif-");
+    #[cfg(unix)]
+    {
+        // As any new file, less the umask; a temporary file is private.
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(folder)?;
+    write(file.as_file_mut())?;
+    file.as_file().sync_all()?;
+    // Dropped in an error, the temporary file is removed.
+    if force { file.persist(path) } else { file.persist_noclobber(path) }.map(drop).map_err(|e| e.error)
+}
+
+/// Writes over an existing file and, if that fails, puts back what it held.
+/// Another file moved into its place would take the folder's permissions:
+/// a report its owner had closed to others would open to them.
+fn overwrite(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        // A device or a pipe.
+        return write(&mut file);
+    }
+    let old = std::fs::read(path)?;
+    // Cut to length only after, so the old text's room on the disk is there
+    // to put it back.
+    let written = write(&mut file).and_then(|()| {
+        let end = file.stream_position()?;
+        file.set_len(end)?;
+        file.sync_all()
+    });
+    written.map_err(|e| {
+        let restored = file.rewind().and_then(|()| file.write_all(&old)).and_then(|()| file.set_len(old.len() as u64));
+        match restored {
+            Ok(()) => e,
+            Err(lost) => std::io::Error::new(e.kind(), format!("{e}; what it held could not be put back: {lost}")),
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::path::Path;
+
     #[test]
     fn an_output_made_after_the_check_is_not_replaced_without_force() {
         let dir = std::env::temp_dir().join(format!("docdif-write-output-{}", std::process::id()));
@@ -294,5 +362,99 @@ mod tests {
         super::write_output(&path, "ours", true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The names in a folder.
+    fn names(dir: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.collect()
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_old_file_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        let partly = |file: &mut std::fs::File| {
+            file.write_all(b"<!doctype")?;
+            Err(std::io::Error::other("the disk is full"))
+        };
+        for force in [false, true] {
+            assert!(super::replace(&path, force, partly).is_err());
+            assert!(names(dir.path()).is_empty());
+        }
+        std::fs::write(&path, "the last report").unwrap();
+        assert!(super::replace(&path, true, partly).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the last report");
+        assert_eq!(names(dir.path()), ["report.html"]);
+    }
+
+    #[test]
+    fn a_file_made_while_writing_is_not_replaced_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        let write = |file: &mut std::fs::File| {
+            std::fs::write(&path, "theirs")?;
+            file.write_all(b"ours")
+        };
+        let error = super::replace(&path, false, write).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), ["report.html"]);
+        super::replace(&path, true, |file| file.write_all(b"ours")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
+        assert_eq!(names(dir.path()), ["report.html"]);
+    }
+
+    #[test]
+    fn a_file_written_over_is_still_the_same_file() {
+        // So it keeps its permissions, which another name for it shows.
+        let dir = tempfile::tempdir().unwrap();
+        let (path, name) = (dir.path().join("report.html"), dir.path().join("other-name.html"));
+        std::fs::write(&path, "a longer report than the next").unwrap();
+        std::fs::hard_link(&path, &name).unwrap();
+        super::replace(&path, true, |file| file.write_all(b"ours")).unwrap();
+        assert_eq!(std::fs::read_to_string(&name).unwrap(), "ours");
+        let longer = |file: &mut std::fs::File| {
+            file.write_all(b"longer than what was there")?;
+            Err(std::io::Error::other("the disk is full"))
+        };
+        assert!(super::replace(&path, true, longer).is_err());
+        assert_eq!(std::fs::read_to_string(&name).unwrap(), "ours");
+    }
+
+    #[test]
+    fn a_link_to_a_missing_file_is_kept_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("missing.html", &path);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("missing.html", &path);
+        if cfg!(windows) && made.is_err() {
+            // Windows lets only some accounts make links.
+            return;
+        }
+        made.unwrap();
+        for force in [false, true] {
+            assert!(super::write_output(&path, "ours", force).is_err());
+            assert!(path.is_symlink());
+            assert_eq!(names(dir.path()), ["report.html"]);
+        }
+    }
+
+    #[test]
+    fn a_read_only_file_is_kept_even_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        std::fs::write(&path, "kept").unwrap();
+        let open = std::fs::metadata(&path).unwrap().permissions();
+        let mut closed = open.clone();
+        closed.set_readonly(true);
+        std::fs::set_permissions(&path, closed).unwrap();
+        let failure = super::write_output(&path, "ours", true).unwrap_err();
+        assert_eq!(failure.code, "io_error");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        assert_eq!(names(dir.path()), ["report.html"]);
+        std::fs::set_permissions(&path, open).unwrap();
     }
 }

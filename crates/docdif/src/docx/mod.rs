@@ -3,6 +3,7 @@
 //! it are format-neutral.
 
 pub mod diff;
+pub mod html;
 pub mod model;
 mod numbering;
 pub mod reader;
