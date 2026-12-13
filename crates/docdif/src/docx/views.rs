@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use super::diff::{BlockPair, BlockRef, Change, Comparison, Status};
-use super::model::{Block, Document, Location, Revision, RevisionKind, Table, TextBox, all_paragraphs};
+use super::diff::{BlockPair, BlockRef, Change, Comparison, Kind, Status};
+use super::model::{Block, Document, Location, Revision, RevisionKind, Table, TextBox, all_paragraphs, joined_labels};
 
 /// `inspect`: structure and counts, no document text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -17,6 +17,8 @@ pub struct Inspection {
     pub revisions: &'static str,
     pub paragraphs: usize,
     pub headings: usize,
+    /// Paragraphs in a list, by their own properties or their style's.
+    pub numbered: usize,
     pub tables: usize,
     pub sections: usize,
     /// Header and footer parts the sections name.
@@ -59,6 +61,7 @@ pub fn inspect(doc: &Document) -> Inspection {
         revisions: doc.view.as_str(),
         paragraphs: doc.paragraphs().count(),
         headings: doc.paragraphs().filter(|p| p.outline.is_some() && !p.text.trim().is_empty()).count(),
+        numbered: doc.paragraphs().filter(|p| p.numbering.is_some()).count(),
         tables: doc.tables().count(),
         sections: doc.sections.len(),
         headers: doc.headers.len(),
@@ -91,10 +94,18 @@ pub struct TextBlock {
     /// A heading's outline level, 1 for the top.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<u8>,
+    /// The list label Word shows before the text (`제3조`, `1.1`), when it
+    /// shows one. Not part of `text`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<Vec<String>>>,
+    /// The labels in each cell of `rows` (its paragraphs' joined by
+    /// newlines, empty for none), when the table has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_labels: Option<Vec<Vec<String>>>,
     /// A paragraph's pictures, when it has any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pictures: Option<usize>,
@@ -102,6 +113,10 @@ pub struct TextBlock {
     /// joined by newlines), when it anchors any. Not part of `text`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_boxes: Option<Vec<String>>,
+    /// The labels in each of `textBoxes` (its paragraphs' joined by
+    /// newlines, empty for none), when any has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_box_labels: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -137,7 +152,7 @@ pub fn text(doc: &Document, filter: &TextFilter) -> Text {
                 }
                 let heading = heading_text(&path);
                 if let Some(l) = level {
-                    path.push((l, p.text.trim().to_owned()));
+                    path.push((l, p.title()));
                 }
                 let under =
                     wanted.as_ref().is_none_or(|w| path.iter().any(|(_, t)| t.to_lowercase().contains(w.as_str())));
@@ -149,11 +164,14 @@ pub fn text(doc: &Document, filter: &TextFilter) -> Text {
                         heading,
                         style: doc.style_name(p).map(str::to_owned),
                         level: level.map(|l| l + 1),
+                        label: Some(p.label()).filter(|l| !l.is_empty()).map(str::to_owned),
                         text: Some(p.text.clone()),
                         rows: None,
+                        row_labels: None,
                         pictures: (!p.pictures.is_empty()).then_some(p.pictures.len()),
                         text_boxes: (!p.text_boxes.is_empty())
                             .then(|| p.text_boxes.iter().map(text_box_text).collect()),
+                        text_box_labels: text_box_labels(&p.text_boxes),
                     });
                 }
             }
@@ -168,16 +186,26 @@ pub fn text(doc: &Document, filter: &TextFilter) -> Text {
                         heading: heading_text(&path),
                         style: None,
                         level: None,
+                        label: None,
                         text: None,
                         rows: Some(t.texts()),
+                        row_labels: t.labels(),
                         pictures: None,
                         text_boxes: None,
+                        text_box_labels: None,
                     });
                 }
             }
         }
     }
     Text { format: "docx", revisions: doc.view.as_str(), blocks }
+}
+
+/// Each text box's labels, as [`text_box_text`] joins its paragraphs;
+/// `None` when no paragraph in them has one.
+fn text_box_labels(boxes: &[TextBox]) -> Option<Vec<String>> {
+    let labels: Vec<Option<String>> = boxes.iter().map(|t| joined_labels(&all_paragraphs(&t.blocks))).collect();
+    labels.iter().any(Option::is_some).then(|| labels.into_iter().map(Option::unwrap_or_default).collect())
 }
 
 /// A text box's paragraphs, joined by newlines.
@@ -224,6 +252,7 @@ pub fn inspect_listing(i: &Inspection) -> String {
     let rows = [
         ("paragraphs", i.paragraphs),
         ("headings", i.headings),
+        ("numbered", i.numbered),
         ("tables", i.tables),
         ("sections", i.sections),
         ("headers", i.headers),
@@ -254,14 +283,31 @@ fn one_line(text: &str) -> String {
     text.replace('\n', "\\n").replace('\t', "\\t")
 }
 
+/// A text with the labels of its paragraphs before them, on one line. A
+/// label per line of text goes with its line; otherwise they go in front.
+fn labelled(label: Option<&str>, text: &str) -> String {
+    let Some(label) = label.filter(|l| !l.is_empty()) else { return one_line(text) };
+    let put = |label: &str, text: &str| match (label, text) {
+        ("", _) => text.to_owned(),
+        (_, "") => label.to_owned(),
+        _ => format!("{label} {text}"),
+    };
+    if label.split('\n').count() == text.split('\n').count() {
+        let lines: Vec<String> = label.split('\n').zip(text.split('\n')).map(|(l, t)| put(l, t)).collect();
+        return one_line(&lines.join("\n"));
+    }
+    one_line(&put(label, text))
+}
+
 pub fn text_listing(t: &Text) -> String {
     let mut out = String::new();
     for b in &t.blocks {
         if let (Some(n), Some(text)) = (b.paragraph, &b.text) {
             let style = b.style.as_deref().map(|s| format!("[{s}] ")).unwrap_or_default();
-            let _ = writeln!(out, "p{n:<5}{style}{}", one_line(text));
-            for t in b.text_boxes.iter().flatten() {
-                let _ = writeln!(out, "      [text box] {}", one_line(t));
+            let _ = writeln!(out, "p{n:<5}{style}{}", labelled(b.label.as_deref(), text));
+            for (k, t) in b.text_boxes.iter().flatten().enumerate() {
+                let label = b.text_box_labels.as_ref().map(|l| l[k].as_str());
+                let _ = writeln!(out, "      [text box] {}", labelled(label, t));
             }
             if let Some(n) = b.pictures {
                 let _ = writeln!(out, "      [{n} picture{}]", if n == 1 { "" } else { "s" });
@@ -269,7 +315,8 @@ pub fn text_listing(t: &Text) -> String {
         }
         if let (Some(n), Some(rows)) = (b.table, &b.rows) {
             for (r, row) in rows.iter().enumerate() {
-                let cells: Vec<String> = row.iter().map(|c| one_line(c)).collect();
+                let label = |c: usize| b.row_labels.as_ref().map(|l| l[r][c].as_str());
+                let cells: Vec<String> = row.iter().enumerate().map(|(c, text)| labelled(label(c), text)).collect();
                 let _ = writeln!(out, "t{n}r{:<3} {}", r + 1, cells.join(" | "));
             }
         }
@@ -394,9 +441,17 @@ fn change_listing(ch: &Change, out: &mut String) {
         let _ = write!(out, "  [{}]", ch.heading.join(" > "));
     }
     out.push('\n');
-    let shown = |p: &super::diff::Place| match &p.image {
-        Some(image) => format!("[image {image}]"),
-        None => one_line(&p.text),
+    let shown = |p: &super::diff::Place| {
+        if let Some(image) = &p.image {
+            return format!("[image {image}]");
+        }
+        if ch.kind == Kind::Numbering || p.numbering.is_some() {
+            return one_line(&format!("{}: {}", p.numbering.as_deref().unwrap_or("not numbered"), p.text));
+        }
+        // A note's or text box's place carries the label of the paragraph
+        // it hangs off, not one of its own.
+        let own = p.footnote.is_none() && p.endnote.is_none() && p.textbox.is_none();
+        labelled(p.label.as_deref().filter(|_| own), &p.text)
     };
     if let Some(p) = &ch.base {
         let _ = writeln!(out, "  - {}", shown(p));

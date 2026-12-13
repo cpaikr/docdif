@@ -663,6 +663,84 @@ pub fn styled(style: &str, text: &str) -> String {
     )
 }
 
+/// A paragraph in the list `num` (`w:numId`) at `level` (0 for the first).
+pub fn numbered(num: u32, level: u8, text: &str) -> String {
+    format!("<w:p><w:pPr>{}</w:pPr>{}</w:p>", number_properties(num, level), run(text))
+}
+
+/// The `w:numPr` of a paragraph or style in the list `num` at `level`.
+pub fn number_properties(num: u32, level: u8) -> String {
+    format!(r#"<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr>"#)
+}
+
+/// A `w:lvl` starting at 1: its number format and text (`%1.%2`).
+pub fn list_level(level: u8, format: &str, text: &str) -> String {
+    format!(
+        r#"<w:lvl w:ilvl="{level}"><w:start w:val="1"/><w:numFmt w:val="{format}"/><w:lvlText w:val="{}"/><w:lvlJc w:val="left"/></w:lvl>"#,
+        escape(text)
+    )
+}
+
+/// The lists of [`agreement`]. List 1 numbers articles (제1조), clauses
+/// (1.1), and items ((a)); list 2 is the same one, its articles restarted
+/// at 1; list 3 counts 가., 나.; and list 4 is a separate copy of list 1.
+pub fn clause_lists() -> String {
+    let articles =
+        [list_level(0, "decimal", "제%1조"), list_level(1, "decimal", "%1.%2"), list_level(2, "lowerLetter", "(%3)")];
+    let list = |id: u32, levels: &[String]| {
+        format!(
+            r#"<w:abstractNum w:abstractNumId="{id}"><w:multiLevelType w:val="multilevel"/>{}</w:abstractNum>"#,
+            levels.concat()
+        )
+    };
+    [
+        list(0, &articles),
+        list(1, &[list_level(0, "ganada", "%1.")]),
+        list(2, &articles),
+        r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#.to_owned(),
+        r#"<w:num w:numId="2"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>"#.to_owned(),
+        r#"<w:num w:numId="3"><w:abstractNumId w:val="1"/></w:num>"#.to_owned(),
+        r#"<w:num w:numId="4"><w:abstractNumId w:val="2"/></w:num>"#.to_owned(),
+    ]
+    .concat()
+}
+
+/// An agreement numbered by [`clause_lists`]: its `Heading2`s are articles
+/// by their style, and its table's first column counts in list 3.
+pub fn agreement() -> RawDocument {
+    let row = |item: &str, fee: &str| {
+        format!("<w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>", numbered(3, 0, item), paragraph(fee))
+    };
+    let blocks = [
+        styled("Heading1", "Service agreement"),
+        styled("Heading2", "Scope"),
+        numbered(1, 1, "The bindery repairs the bindings of the reference collection."),
+        numbered(1, 1, "The bindery returns each volume within a week."),
+        styled("Heading2", "Fees"),
+        numbered(1, 1, "The library pays the fees below."),
+        numbered(1, 2, "Fees exclude tax."),
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>{}{}</w:tbl>"#,
+            row("Rebinding", "120"),
+            row("Cleaning", "40")
+        ),
+        styled("Heading2", "기간"),
+        numbered(1, 1, "이 계약의 기간은 서명한 날부터 1년으로 한다."),
+    ]
+    .concat();
+    numbered_document(&blocks)
+}
+
+/// A document holding `blocks_xml`, with [`clause_lists`] and the basic
+/// styles, `Heading2` numbering articles.
+pub fn numbered_document(blocks_xml: &str) -> RawDocument {
+    let outline = r#"<w:pPr><w:outlineLvl w:val="1"/>"#;
+    let styles = basic_styles();
+    assert!(styles.contains(outline), "Heading2 has its outline level");
+    let numbered = format!(r#"<w:pPr>{}<w:outlineLvl w:val="1"/>"#, number_properties(1, 0));
+    RawDocument::new(blocks_xml).styles(&styles.replace(outline, &numbered)).numbering(&clause_lists())
+}
+
 /// A table of plain-text cells, one inner slice per row.
 pub fn table(rows: &[&[&str]]) -> String {
     let columns = rows.iter().map(|r| r.len()).max().unwrap_or(0);

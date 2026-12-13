@@ -10,10 +10,9 @@ pub mod align;
 pub mod docx;
 mod error;
 pub mod format;
-#[allow(dead_code, reason = "kept in step with pptdif; some helpers wait for later milestones")]
 mod package;
 mod textdiff;
-#[allow(dead_code, reason = "kept in step with pptdif; some helpers wait for later milestones")]
+#[allow(dead_code, reason = "kept in step with pptdif, which uses every helper")]
 mod xml;
 
 pub use error::{Error, ErrorCode};

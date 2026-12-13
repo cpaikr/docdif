@@ -578,6 +578,22 @@ fn kept_styles_count_against_the_record_limit() {
     assert_eq!(limited(&doc, 2).unwrap_err().code, ErrorCode::InvalidArchive);
     assert_eq!(limited(&doc, 4).unwrap_err().code, ErrorCode::InvalidArchive);
     assert!(limited(&doc, 5).is_ok());
+    // Each one written counts, though an id keeps one.
+    let styles = style(1).replace(r#""paragraph""#, r#""character""#).repeat(3);
+    let doc = RawDocument::new(&paragraph("x")).styles(&styles);
+    assert_eq!(limited(&doc, 4).unwrap_err().code, ErrorCode::InvalidArchive);
+    assert!(limited(&doc, 5).is_ok());
+}
+
+#[test]
+fn styles_and_lists_count_against_one_record_limit() {
+    // A list and its levels: one of ten records.
+    let numbering = r#"<w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#;
+    let style = r#"<w:style w:type="paragraph" w:styleId="S"><w:name w:val="S"/></w:style>"#;
+    // No block to read, so nothing is counted after them.
+    let doc = RawDocument::new("").styles(&style.repeat(10)).numbering(numbering);
+    assert_eq!(limited(&doc, 19).unwrap_err().code, ErrorCode::InvalidArchive);
+    assert!(limited(&doc, 20).is_ok());
 }
 
 #[test]

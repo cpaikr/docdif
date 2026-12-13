@@ -44,6 +44,7 @@ const fn kind_of(kind: Kind) -> diff::Kind {
         Kind::Picture => diff::Kind::Picture,
         Kind::Textbox => diff::Kind::Textbox,
         Kind::Section => diff::Kind::Section,
+        Kind::Numbering => diff::Kind::Numbering,
     }
 }
 

@@ -21,10 +21,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+# python -I leaves the script's folder off the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import word_app  # noqa: E402
+from word_app import WD_DO_NOT_SAVE  # noqa: E402
+
 WD_FORMAT_XML_DOCUMENT = 12
-WD_DO_NOT_SAVE = 0
-WD_ALERTS_NONE = 0
-MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
 
 
 def blocks(exe: str, path: Path, view: str | None) -> list | None:
@@ -69,6 +71,7 @@ def resolved(app, source: Path, out: Path, accept: bool) -> None:
 def main(argv: list[str]) -> int:
     import win32com.client as win32
 
+    word_app.utf8_output()
     show = "--show" in argv
     args = [a for a in argv if a != "--show"]
     if not args:
@@ -88,14 +91,8 @@ def main(argv: list[str]) -> int:
     # Everything Word writes goes here, and the folder is removed at the end.
     work = Path(tempfile.mkdtemp(prefix="docdif-rev-"))
     app = None
-    # DispatchEx starts a Word of this script's own, never the instance the
-    # user runs, so it is quit at the end whatever happens. Its alerts and
-    # macro security last only as long as it does; the user name, options,
-    # and templates are never changed.
     try:
-        app = win32.DispatchEx("Word.Application")
-        app.DisplayAlerts = WD_ALERTS_NONE
-        app.AutomationSecurity = MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+        app, before = word_app.start(win32)
         for n, path in enumerate(tracked_docs):
             checked += 1
             copy = work / f"{n}{path.suffix}"
@@ -117,26 +114,13 @@ def main(argv: list[str]) -> int:
                             print(f"    docdif lists {len(ours)} blocks, Word {len(word)}")
     finally:
         if app is not None:
-            close(app)
+            word_app.finish(app, before, work)
         shutil.rmtree(work, ignore_errors=True)
     print(
         f"  revision parity: {checked} tracked document(s), {failed - len(unreadable)} view(s) differ, "
         f"{len(unreadable)} could not be inspected"
     )
     return 1 if failed else 0
-
-
-def close(app) -> None:
-    """Closes any document still open in this script's Word without saving,
-    then quits it."""
-    try:
-        try:
-            while app.Documents.Count > 0:
-                app.Documents(1).Close(WD_DO_NOT_SAVE)
-        finally:
-            app.Quit(WD_DO_NOT_SAVE)
-    except Exception:  # noqa: BLE001 - Word already gone
-        pass
 
 
 if __name__ == "__main__":

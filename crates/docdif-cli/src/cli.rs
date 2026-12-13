@@ -23,8 +23,10 @@ needs no Word. A file with tracked changes is read with all of them
 accepted (--revisions reject reads the original text), and a
 tracked_changes warning says so. compare covers the body's paragraphs and
 tables, footnotes and endnotes, headers and footers, pictures, text boxes,
-and page setup. Page numbers, tables of contents, cross-references, and
-dates Word recomputes are counted apart as computed. A not_compared
+page setup, and list numbering. List labels (1.1, (a), 제3조) are shown
+as Word computes them. Page numbers, tables of contents, cross-references,
+and dates Word recomputes, and labels that only count differently because
+of the paragraphs before them, are counted apart as computed. A not_compared
 warning names what else a file holds (comments, charts, SmartArt, embedded
 objects, other shapes). Formatting is not compared.";
 
@@ -71,6 +73,9 @@ pub enum Kind {
     Textbox,
     /// A section's page setup, or a section inserted or deleted.
     Section,
+    /// A paired paragraph's list, list level, number format, or restart, or
+    /// numbering added or removed.
+    Numbering,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -93,9 +98,9 @@ pub enum Align {
 pub enum Command {
     /// Document structure without its text.
     ///
-    /// Counts of paragraphs, headings, tables, sections, headers and
-    /// footers, notes, comments, pictures, text boxes, fields, and tracked
-    /// changes, and the paragraph styles in use.
+    /// Counts of paragraphs, headings, numbered paragraphs, tables, sections,
+    /// headers and footers, notes, comments, pictures, text boxes, fields,
+    /// and tracked changes, and the paragraph styles in use.
     #[command(after_help = "\
 Examples:
   docdif inspect contract.docx
@@ -121,7 +126,11 @@ Examples:
 
 Paragraphs and tables are numbered separately, from 1, in the view read
 (--revisions). Tabs are \\t and line breaks \\n. Field results (page
-numbers, cross-references) show the text Word saved. A paragraph's text
+numbers, cross-references) show the text Word saved. The label Word shows
+before a numbered paragraph is apart from its text (label, and rowLabels
+for a table's cells); headings above a block, and --heading, include it. A
+symbol font's bullet shows as •. A numbering_unknown warning names number
+formats docdif cannot write, whose paragraphs have no label. A paragraph's text
 boxes are listed apart from its text (textBoxes), and its pictures are
 counted (pictures).")]
     Text {
@@ -185,8 +194,13 @@ Reading the result:
   paragraphs referencing it), header and footer (by section and type:
   default, first, even), picture (by image: its bytes' hash, or a linked
   picture's target), textbox (paired through its anchoring paragraph),
-  and section (page size, orientation, margins, columns). Blank paragraphs
-  are not compared. Field results Word recomputes (PAGE, NUMPAGES, TOC,
+  section (page size, orientation, margins, columns), and numbering (a
+  paired paragraph's list, list level, number format, start, or restart,
+  or numbering added or removed; numbering on each side gives the label, level, and
+  format). label on a side is the list label Word shows at that paragraph
+  or cell; one that differs only because of the paragraphs before it, as
+  after an inserted clause, is counted in summary.computed, not listed.
+  Blank paragraphs are not compared. Field results Word recomputes (PAGE, NUMPAGES, TOC,
   PAGEREF, REF, SEQ, STYLEREF, and dates) compare by the field's code: a
   difference only in such a result is counted in summary.computed, not
   listed. summary counts body block pairs by status and every change by

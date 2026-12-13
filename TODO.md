@@ -5,9 +5,40 @@ holds what is left. Remove an item when it lands.
 
 ## Next
 
-- **M3:** numbering labels (PLAN.md, "Milestones"). Remove the
-  `dead_code` allowances in `crates/docdif/src/lib.rs` once `package` and
-  `xml` have no unused parts (M2 still leaves some).
+- **M4:** the HTML report (PLAN.md, "HTML report").
+- **Number formats without a label:** `cardinalText`, `ordinalText`,
+  `chicago`, the `aiueo` and `iroha` families, `hebrew1` and `hebrew2`,
+  the Arabic, Russian, Vietnamese, and Hindi ones, and
+  `ideographZodiacTraditional`. Their paragraphs show no label and a
+  `numbering_unknown` warning counts them, as it does for a list that is
+  not defined (Word shows "1." there). Add one when a real document needs
+  it. `ordinal` is written in English (1st); Word follows the paragraph's
+  language (French 2e).
+- **Labels known to differ from Word's,** none seen in a Word-saved
+  document: a visible paragraph right after one whose paragraph mark
+  alone is hidden has no label in Word and has one here; styles based on
+  each other in a circle, and an abstract list written after the
+  `w:num` that names it, are read by docdif's own rule. So are, seen in
+  hand-written documents only: a list with `w15:restartNumberingAfterBreak`
+  whose first paragraph is in a `w:num` with a `w:startOverride` of 5
+  (Word counts 1, 5, docdif 5, 6); text
+  hidden by the default style or the document defaults, whose hidden
+  paragraphs Word sometimes counts; a level above the first in the
+  document defaults' `w:numPr`; and a document with no default style
+  (Word then numbers fewer of the styled paragraphs).
+- **Where numbering is not compared:** blank paragraphs of the body (they
+  count, but are not compared), one whose text is all computed results and
+  which no counterpart is found for, and which list a paragraph of a table
+  cell, note, header, footer, or text box is in, where that list begins or
+  restarts, and where its levels start: those count as computed there.
+- **Which label shows an edited list:** two lists are matched by the
+  paragraphs opposite each other, so where a paragraph was put in another
+  list or restarts one and kept its label, the next label to differ in the
+  same run of the list is listed for it. When none does, the two files
+  show the same labels and nothing is listed.
+- **Private corpus, M3:** label parity has not run over real documents;
+  `check.py` runs it, counts only, once `fixtures/private/` exists and
+  Word is there.
 - **Computed fields:** the list in `COMPUTED_FIELDS`
   (`crates/docdif/src/docx/reader.rs`) is the plan's plus `TIME`,
   `CREATEDATE`, `SAVEDATE`, `PRINTDATE`, and `SECTIONPAGES`. Decide on
@@ -103,8 +134,66 @@ accepted and rejected views checked against Word by
 - With personal information removed on save, Word renames most revision
   authors to `Author` and keeps `word/people.xml`.
 
-Still unverified: numbering reached through a paragraph style and level
-overrides, Korean `numFmt` values, which header and footer Word shows in a
+Observed in `fixtures/word/word-numbering.docx` (Word 16, 2026-12-13),
+with every label in both views checked against Word by
+`scripts/numbering_parity.py`:
+
+- Headings number through their styles: the style's `w:numPr` names the
+  list, and its level unless it is the first; the list's level names the
+  style back (`w:pStyle`). The paragraphs hold no `w:numPr`.
+- Removing a heading's number writes `w:numId` 0 with `w:ilvl` 0 in the
+  paragraph. An empty numbered paragraph has a label and counts; numbered
+  table cells count in reading order.
+- Word's names for its Korean choices: 가 `ganada`, ㄱ `chosung`, 하나
+  `koreanCounting`, 일 `koreanDigital` and `koreanLegal`, 一
+  `koreanDigital2`, ① `decimalEnclosedCircle`.
+- A tracked change of list level is a `w:pPrChange` holding the old
+  `w:numPr`, which Reject All restores.
+- Through COM, Word restarts a list by making a new abstract list. The
+  fixture's `w:startOverride` and replaced level came in as XML
+  (`Range.InsertXML`); Word labelled them and saved them unchanged. What
+  the "Restart at 1" menu command writes has not been observed.
+
+Seen only in hand-written documents Word opened (Word 16, 2026-12-13),
+each held by `crates/docdif/tests/numbering.rs` or the format table in
+`numbering.rs`, and not yet by a Word-saved file:
+
+- Every `w:num` over one abstract list shares its count, and so do
+  abstract lists with one `w:nsid`. `w:startOverride` fires once, where
+  its `w:num` is first used at a level it overrides. A replaced level
+  alone does not restart.
+- `w:lvlRestart` 0 never restarts and n restarts only after level n or
+  above; an n that is not above the level itself leaves the label blank. A
+  level skipped over counts as started. A missing `w:start` is 0. Word
+  keeps 31 UTF-16 units of a level's text.
+- `w:isLgl` writes every number in decimal but `decimalZero`; a bullet or
+  `none` level that `%n` names adds nothing.
+- `w15:restartNumberingAfterBreak="1"` restarts the list in each section.
+- `w:numStyleLink` finds the list whose `w:styleLink` names the same
+  style, not the list the style itself numbers in.
+- `w:numId` and `w:ilvl` inherit apart from each other. Only one style
+  numbers at each level of a list: the one `w:pStyle` names if it numbers
+  in that list, else the first in `styles.xml`.
+- Not counted: a wholly hidden paragraph, an empty one that only ends a
+  section, and an empty cell merged into the one above. Text is hidden
+  by its own `w:vanish`, else by its styles: a paragraph style and a
+  character style that both hide it show it.
+- A `w:pStyle` naming no style is the default one. `w:numPr` in the
+  document defaults numbers every paragraph that says nothing else, as if
+  the default style had it.
+- Reject All restores the style a `w:pPrChange` holds, not only its
+  numbering.
+- The body, its text boxes, headers and footers together, footnotes, and
+  endnotes each count apart. The oracle covers the body only, and the
+  order of text boxes inside headers is a guess.
+- Circled numbers end at ⑮ with this Korean Word and turn to plain
+  digits after it. Korean counting drops the 1 that ends a number of ten
+  thousands: 110000 is 십만, like 100000. docdif writes what Word does.
+  Checked against Word at 271 chosen and 570 random numbers a format.
+- Word shows no label for lists beyond about the 2,046th `w:num` of a
+  document. docdif labels them.
+
+Still unverified: which header and footer Word shows in a
 section that names none (read as the previous section's, per the
 specification), that first-page parts are in use only with `w:titlePg`
 and even-page ones only with `w:evenAndOddHeaders` (also the

@@ -5,7 +5,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use docdif_fixtures::{Content, RawDocument, basic, content, notes, paragraph, table, tracked};
+use docdif_fixtures::{
+    Content, RawDocument, agreement, basic, clause_lists, content, list_level, notes, numbered, numbered_document,
+    paragraph, styled, table, tracked,
+};
 use serde_json::{Value, json};
 
 struct Run {
@@ -907,4 +910,78 @@ fn hostile_nesting_up_to_the_parsers_limit_still_gives_one_envelope() {
         assert_eq!(run.code, 0, "{name}: {}", run.stdout);
         assert_eq!(env["result"]["summary"]["changes"], json!({}), "{name}");
     }
+}
+
+#[test]
+fn numbered_paragraphs_show_the_label_word_does() {
+    let dir = scratch("labels");
+    let doc = write(&dir, "agreement.docx", &agreement().to_bytes());
+    let env = success(&docdif(["text", &doc]), "text");
+    let blocks = env["result"]["blocks"].as_array().unwrap();
+    // The label is apart from the text, and part of the heading paths.
+    assert_eq!((&blocks[1]["label"], &blocks[1]["text"]), (&json!("제1조"), &json!("Scope")));
+    assert_eq!(blocks[2]["heading"], json!(["Service agreement", "제1조 Scope"]));
+    assert_eq!(blocks[2]["label"], "1.1");
+    assert!(blocks[0].get("label").is_none());
+    assert_eq!(blocks[7]["rows"], json!([["Rebinding", "120"], ["Cleaning", "40"]]));
+    assert_eq!(blocks[7]["rowLabels"], json!([["가.", ""], ["나.", ""]]));
+    assert_eq!(env["warnings"], json!([]));
+
+    let text = docdif(["text", &doc, "--heading", "제2조", "--format", "text"]);
+    assert_eq!(
+        listing(&text),
+        "p5    [heading 2] 제2조 Fees\n\
+         p6    [Normal] 2.1 The library pays the fees below.\n\
+         p7    [Normal] (a) Fees exclude tax.\n\
+         t1r1   가. Rebinding | 120\n\
+         t1r2   나. Cleaning | 40\n"
+    );
+    let env = success(&docdif(["inspect", &doc]), "inspect");
+    assert_eq!(env["result"]["numbered"], 8);
+}
+
+#[test]
+fn compare_lists_changed_numbering_and_counts_renumbering() {
+    let dir = scratch("numbering");
+    let article = styled("Heading2", "Terms");
+    let clause = |level, text: &str| numbered(1, level, text);
+    let (repairs, returns, pays) =
+        ("The bindery repairs the bindings.", "Volumes are returned in a week.", "The library pays each invoice.");
+    let save = |name: &str, blocks: &[String]| write(&dir, name, &numbered_document(&blocks.concat()).to_bytes());
+    let base = save("base.docx", &[article.clone(), clause(1, repairs), clause(1, returns), clause(1, pays)]);
+    let other = save(
+        "other.docx",
+        &[article, clause(1, "Couriers collect the crates."), clause(1, repairs), clause(1, returns), clause(2, pays)],
+    );
+    let env = success(&docdif(["compare", &base, &other]), "compare");
+    let r = &env["result"];
+    assert_eq!(r["summary"]["changes"], json!({"numbering": 1, "paragraph": 1}));
+    assert_eq!(r["summary"]["computed"], 2);
+    let change = &r["changes"][1];
+    assert_eq!((&change["id"], &change["status"]), (&json!("body:p4:p5:numbering"), &json!("changed")));
+    assert_eq!(change["heading"], json!(["제1조 Terms"]));
+    assert_eq!(
+        change["base"],
+        json!({"paragraph": 4, "label": "1.3", "numbering": "1.3 (level 2, \"%1.%2\" decimal, decimal)", "text": pays})
+    );
+    assert_eq!(change["other"]["label"], "(a)");
+
+    let text = docdif(["compare", &base, &other, "--format", "text"]);
+    let text = listing(&text);
+    assert!(text.contains("\n  + 1.1 Couriers collect the crates.\n"), "{text}");
+    assert!(text.contains("\n  + (a) (level 3, \"(%3)\" lowerLetter): The library pays each invoice.\n"), "{text}");
+
+    let env = success(&docdif(["compare", &base, &other, "--kind", "numbering"]), "compare");
+    assert_eq!((&env["result"]["listed"], &env["result"]["omitted"]), (&json!(1), &json!({"paragraph": 1})));
+}
+
+#[test]
+fn a_number_format_docdif_does_not_know_is_a_warning() {
+    let dir = scratch("unknown_format");
+    let lists = clause_lists().replace(&list_level(1, "decimal", "%1.%2"), &list_level(1, "hebrew1", "%2."));
+    let doc = numbered_document(&numbered(1, 1, "The bindery repairs the bindings.")).numbering(&lists);
+    let env = success(&docdif(["text", &write(&dir, "hebrew.docx", &doc.to_bytes())]), "text");
+    assert_eq!(warning_codes(&env), ["numbering_unknown"]);
+    assert!(env["warnings"][0]["message"].as_str().unwrap().contains("number format hebrew1 (1)"), "{env}");
+    assert!(env["result"]["blocks"][0].get("label").is_none());
 }

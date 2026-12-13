@@ -2,7 +2,7 @@
 """Has Word write the public fixtures under fixtures/word/.
 
 Usage:
-  python -I scripts/word_fixture.py
+  python -I scripts/word_fixture.py [NAME...]   # every document, or those named
 
 Every word in them is invented. Word builds each document from nothing:
 
@@ -16,6 +16,15 @@ Every word in them is invented. Word builds each document from nothing:
   of it: an inserted word, a deleted sentence, a deleted paragraph mark, a
   moved paragraph, an inserted table row, a formatting change, and a word
   inserted in the text box.
+- `word-numbering.docx`: numbered paragraphs of every kind docdif labels.
+  Articles (제1조, 1.1, 1.1.1) through the heading styles, one heading with
+  its numbering removed and one empty; a list whose number formats are
+  Korean, circled, and zero-padded; legal numbering; a list continued and
+  restarted; a list through a paragraph style of its own; a list in table
+  cells; bullets; a list another list restarts at 5 and a third letters,
+  put in as XML because Word's object model writes no `w:lvlOverride`; and,
+  tracked, a numbered paragraph inserted, one deleted,
+  and one moved down a level.
 
 They exist because a file-format fact counts as verified only once it has
 been seen in a file Word saved (PLAN.md, "Unverified facts"). The files are
@@ -42,12 +51,15 @@ import zlib
 from pathlib import Path
 from urllib.parse import quote
 
+# python -I leaves the script's folder off the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import word_app  # noqa: E402
+from word_app import WD_DO_NOT_SAVE  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "fixtures" / "word"
 
 WD_FORMAT_XML_DOCUMENT = 12
-WD_ALERTS_NONE = 0
-WD_DO_NOT_SAVE = 0
 WD_RDI_ALL = 99
 WD_STORY_END = 6
 WD_PARAGRAPH = 4
@@ -66,9 +78,27 @@ WD_REF_TYPE_HEADING = 1
 WD_NUMBER_FULL_CONTEXT = -4
 WD_OUTLINE_NUMBER_GALLERY = 3
 WD_LIST_APPLY_TO_WHOLE_LIST = 0
+WD_LIST_APPLY_TO_SELECTION = 2
 WD_STYLE_HEADING_1 = -2
 WD_STYLE_HEADING_2 = -3
+WD_STYLE_HEADING_3 = -4
 WD_STYLE_NORMAL = -1
+WD_STYLE_TYPE_PARAGRAPH = 1
+WD_TRAILING_SPACE = 1
+# WdListNumberStyle
+WD_ARABIC = 0
+WD_UPPER_ROMAN = 1
+WD_LOWER_LETTER = 4
+WD_CIRCLED = 18
+WD_ARABIC_ZERO = 22
+WD_BULLET = 23
+WD_GANADA = 24
+WD_CHOSUNG = 25
+WD_HANJA_READ = 41
+WD_HANJA_READ_DIGIT = 42
+WD_HANGUL = 43
+WD_HANJA = 44
+WD_LEGAL = 253
 MSO_TEXT_ORIENTATION_HORIZONTAL = 1
 TEXT_BOX = "Courier route: north gate"
 
@@ -255,6 +285,188 @@ def track(doc, notes: list[str]) -> None:
     next(p for p in doc.Paragraphs if p.Range.Text == "Scope of work\r").Range.Font.Bold = True
 
 
+ARTICLES = [
+    (WD_STYLE_HEADING_1, "Loans"),
+    (WD_STYLE_HEADING_2, "The library lends volumes to the bindery."),
+    (WD_STYLE_HEADING_2, "Each loan lasts thirty days."),
+    (WD_STYLE_HEADING_3, "A loan may be renewed once."),
+    (WD_STYLE_HEADING_3, ""),
+    (WD_STYLE_HEADING_3, "A renewal is asked for in writing."),
+    (WD_STYLE_HEADING_1, "Note to the reader"),
+    (WD_STYLE_HEADING_1, "요금"),
+    (WD_STYLE_HEADING_2, "요금은 매월 말에 정산한다."),
+]
+# One paragraph for each level of a list, and the level's format and text.
+FORMATS = [
+    (WD_GANADA, "%1.", "대여 목록을 확인한다."),
+    (WD_CIRCLED, "%2", "서가 번호를 적는다."),
+    (WD_CHOSUNG, "%3)", "겉장을 살핀다."),
+    (WD_HANGUL, "(%4)", "책등을 살핀다."),
+    (WD_HANJA_READ, "%5)", "면지를 살핀다."),
+    (WD_HANJA_READ_DIGIT, "[%6]", "실을 살핀다."),
+    (WD_HANJA, "%7.", "풀을 살핀다."),
+    (WD_ARABIC_ZERO, "%8.", "Weigh the volume."),
+    (WD_LOWER_LETTER, "(%9)", "Sign the list."),
+]
+STEPS = ["Open the crate.", "Count the volumes.", "Close the crate.", "Label the crate.", "Seal the crate."]
+SHELVES = ["North shelf", "South shelf", "East shelf", "West shelf"]
+CHECKS = ["Spine", "Cover", "", "Endpapers"]
+
+
+# One list three `w:num`s share: the second restarts it at 5, and the third
+# replaces its level with letters.
+BOXES = [(1, "Tape measures"), (1, "Awls"), (2, "Needles"), (2, "Beeswax"), (1, "Bone folders"), (3, "Linen")]
+WML = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PACKAGE = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def boxes_xml() -> str:
+    """`BOXES` as the flat package `Range.InsertXML` takes."""
+
+    def part(name: str, kind: str, xml: str) -> str:
+        return (
+            f'<pkg:part pkg:name="{name}" pkg:contentType="application/vnd.openxmlformats-{kind}+xml">'
+            f"<pkg:xmlData>{xml}</pkg:xmlData></pkg:part>"
+        )
+
+    def relationship(kind: str, target: str) -> str:
+        item = f'<Relationship Id="rId1" Type="{OFFICE}/{kind}" Target="{target}"/>'
+        return f'<Relationships xmlns="{PACKAGE}">{item}</Relationships>'
+
+    def level(number_format: str) -> str:
+        return (
+            f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{number_format}"/><w:suff w:val="space"/>'
+            '<w:lvlText w:val="Box %1."/><w:lvlJc w:val="left"/></w:lvl>'
+        )
+
+    def num(number: int, override: str = "") -> str:
+        override = override and f'<w:lvlOverride w:ilvl="0">{override}</w:lvlOverride>'
+        return f'<w:num w:numId="{number}"><w:abstractNumId w:val="0"/>{override}</w:num>'
+
+    lists = (
+        f'<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>{level("decimal")}</w:abstractNum>'
+        + num(1)
+        + num(2, '<w:startOverride w:val="5"/>')
+        + num(3, level("upperLetter"))
+    )
+    body = "".join(
+        f'<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{number}"/></w:numPr></w:pPr>'
+        f"<w:r><w:t>{text}</w:t></w:r></w:p>"
+        for number, text in BOXES
+    )
+    main = "officedocument.wordprocessingml."
+    return (
+        '<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">'
+        + part("/_rels/.rels", "package.relationships", relationship("officeDocument", "word/document.xml"))
+        + part("/word/_rels/document.xml.rels", "package.relationships", relationship("numbering", "numbering.xml"))
+        + part(
+            "/word/document.xml",
+            main + "document.main",
+            f'<w:document xmlns:w="{WML}"><w:body>{body}</w:body></w:document>',
+        )
+        + part("/word/numbering.xml", main + "numbering", f'<w:numbering xmlns:w="{WML}">{lists}</w:numbering>')
+        + "</pkg:package>"
+    )
+
+
+def list_template(doc, levels: list[tuple[int, str]], styles: list[str] | None = None):
+    """A list whose levels are (number style, text), each linked to the
+    paragraph style named for it."""
+    template = doc.ListTemplates.Add(True)
+    for i, (number_style, text) in enumerate(levels, start=1):
+        level = template.ListLevels(i)
+        level.NumberFormat = text
+        level.NumberStyle = number_style
+        level.TrailingCharacter = WD_TRAILING_SPACE
+        level.StartAt = 1
+        if styles:
+            level.LinkedStyle = styles[i - 1]
+    return template
+
+
+def build_numbering(doc, notes: list[str], work: Path) -> None:
+    """Fills an empty document with numbered paragraphs. Every paragraph is
+    written plain before any list is applied: one added after a numbered
+    one would join its list."""
+    del notes, work
+    set_text(doc.Paragraphs(1), "Handling of lent volumes", WD_STYLE_NORMAL)
+    index: dict[str, int] = {}
+
+    def add(text: str, style: int = WD_STYLE_NORMAL) -> int:
+        add_paragraph(doc, text, style)
+        index.setdefault(text, doc.Paragraphs.Count)
+        return doc.Paragraphs.Count
+
+    def span(first: int, last: int):
+        return doc.Range(doc.Paragraphs(first).Range.Start, doc.Paragraphs(last).Range.End)
+
+    articles = [add(text, style) for style, text in ARTICLES]
+    formats = [add(text) for _, _, text in FORMATS]
+    legal = [add(text) for text in ("Crates", "Pine crates", "Oak crates")]
+    steps = [add(text) for text in STEPS]
+    add("The crates leave in the order of the shelves.")
+    shelves = [add(text) for text in SHELVES]
+    bullets = [add(text) for text in ("Tape", "Thread")]
+    holder = doc.Paragraphs(add("")).Range
+    table = doc.Tables.Add(holder, 2, 2)
+    table.Borders.Enable = True
+    for k, text in enumerate(CHECKS):
+        table.Cell(k // 2 + 1, k % 2 + 1).Range.Text = text
+
+    list_of = lambda *levels: list_template(doc, list(levels))  # noqa: E731
+    table.Range.ListFormat.ApplyListTemplate(list_of((WD_ARABIC, "%1)")), False, WD_LIST_APPLY_TO_WHOLE_LIST)
+    mark = list_of((WD_BULLET, chr(0xF0B7)))
+    mark.ListLevels(1).Font.Name = "Symbol"
+    span(bullets[0], bullets[-1]).ListFormat.ApplyListTemplate(mark, False, WD_LIST_APPLY_TO_WHOLE_LIST)
+
+    # A paragraph style of its own, numbered by a list linked to it.
+    style = doc.Styles.Add("Shelf", WD_STYLE_TYPE_PARAGRAPH)
+    style.BaseStyle = doc.Styles(WD_STYLE_NORMAL)
+    for i in shelves:
+        doc.Paragraphs(i).Style = style
+    list_template(doc, [(WD_UPPER_ROMAN, "%1.")], ["Shelf"])
+
+    # Steps 1 to 3, then the same list restarted.
+    step = list_of((WD_ARABIC, "Step %1:"))
+    span(steps[0], steps[-1]).ListFormat.ApplyListTemplate(step, False, WD_LIST_APPLY_TO_WHOLE_LIST)
+    span(steps[3], steps[4]).ListFormat.ApplyListTemplate(step, False, WD_LIST_APPLY_TO_SELECTION)
+
+    # Legal numbering: the Roman article number in decimal below it.
+    box = list_of((WD_UPPER_ROMAN, "Part %1"), (WD_LEGAL, "%1.%2"))
+    span(legal[0], legal[-1]).ListFormat.ApplyListTemplate(box, False, WD_LIST_APPLY_TO_WHOLE_LIST)
+    for i in legal[1:]:
+        doc.Paragraphs(i).Range.ListFormat.ListLevelNumber = 2
+
+    every = list_of(*((number_style, text) for number_style, text, _ in FORMATS))
+    span(formats[0], formats[-1]).ListFormat.ApplyListTemplate(every, False, WD_LIST_APPLY_TO_WHOLE_LIST)
+    for level, i in enumerate(formats, start=1):
+        doc.Paragraphs(i).Range.ListFormat.ListLevelNumber = level
+
+    # Articles through the heading styles; the note's heading opts out.
+    for i in articles:
+        doc.Paragraphs(i).Range.ParagraphFormat.Reset()
+    headings = [doc.Styles(s).NameLocal for s in (WD_STYLE_HEADING_1, WD_STYLE_HEADING_2, WD_STYLE_HEADING_3)]
+    list_template(doc, [(WD_ARABIC, "제%1조"), (WD_ARABIC, "%1.%2"), (WD_ARABIC, "%1.%2.%3")], headings)
+    doc.Paragraphs(index["Note to the reader"]).Range.ListFormat.RemoveNumbers()
+
+    # Into an empty paragraph with one after it, whose mark Word may take.
+    doc.Content.InsertParagraphAfter()
+    doc.Content.InsertParagraphAfter()
+    doc.Paragraphs(doc.Paragraphs.Count - 1).Range.InsertXML(boxes_xml())
+
+
+def track_numbering(doc, notes: list[str]) -> None:
+    """Tracked changes to numbered paragraphs."""
+    del notes
+    doc.TrackRevisions = True
+    doc.TrackFormatting = True
+    find = lambda text: next(p for p in doc.Paragraphs if text in p.Range.Text)  # noqa: E731
+    find("Each loan lasts").Range.InsertBefore("The bindery signs for each loan.\r")
+    find("Count the volumes").Range.Delete()
+    find("Oak crates").Range.ListFormat.ListLevelNumber = 1
+
+
 USER_INFO = r"Software\Microsoft\Office\Common\UserInfo"
 USER_VALUES = ("UserName", "UserInitials")
 
@@ -391,22 +603,32 @@ def leaks(label: str, data: bytes, needles: dict[str, str]) -> list[str]:
     return sorted(set(out))
 
 
-def main() -> int:
+def main(names: list[str]) -> int:
     import win32com.client as win32
 
+    word_app.utf8_output()
     # A neutral folder: Word records the folder a document was saved in.
     work = Path(tempfile.mkdtemp(prefix="w", dir=os.environ.get("SystemDrive", "C:") + "\\"))
     try:
-        return write(win32, work)
+        return write(win32, work, names)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def save(app, saved: Path, tracked: bool, notes: list[str]) -> None:
+# Each document's name, what fills it, and the changes tracked on top.
+DOCUMENTS = {
+    "word-saved.docx": (build, None),
+    "word-tracked.docx": (build, track),
+    "word-numbering.docx": (build_numbering, track_numbering),
+}
+
+
+def save(app, saved: Path, notes: list[str]) -> None:
+    fill, change = DOCUMENTS[saved.name]
     doc = app.Documents.Add()
     try:
-        build(doc, notes, saved.parent)
-        if tracked:
+        fill(doc, notes, saved.parent)
+        if change:
             # Revisions carry an author: an invented one, never the user.
             # Word signs revisions with the signed-in Office account unless
             # told to use its local user information. With that on, the
@@ -421,7 +643,7 @@ def save(app, saved: Path, tracked: bool, notes: list[str]) -> None:
                 name, initials = app.UserName, app.UserInitials
                 app.UserName = "Reviewer"
                 try:
-                    track(doc, notes)
+                    change(doc, notes)
                 finally:
                     app.UserName = name
                     app.UserInitials = initials
@@ -433,35 +655,30 @@ def save(app, saved: Path, tracked: bool, notes: list[str]) -> None:
         doc.RemovePersonalInformation = True
         doc.SaveAs2(str(saved), WD_FORMAT_XML_DOCUMENT)
     finally:
-        # Close only the document this script made: Word runs one instance,
-        # which may hold the user's own documents.
         doc.Close(WD_DO_NOT_SAVE)
 
 
-def write(win32, work: Path) -> int:
+def write(win32, work: Path, names: list[str]) -> int:
     # Read before Word starts: Word writes the name it signs with to the
     # registry when it is set and again when Word quits.
     user_info = office_user_info()
     before = word_pids()
-    app = win32.DispatchEx("Word.Application")
+    app, session = word_app.start(win32)
     ours = word_pids() - before
     name = (user_info or {}).get("UserName")
     signers = [str(name[0])] if name else []
     notes: list[str] = []
-    outputs = [(work / "word-saved.docx", False), (work / "word-tracked.docx", True)]
+    outputs = [work / name for name in names or DOCUMENTS]
     still_running: set[int] = set()
     try:
-        app.Visible = False
-        app.DisplayAlerts = WD_ALERTS_NONE
         signers.append(str(app.UserName))
-        for saved, tracked in outputs:
-            save(app, saved, tracked, notes)
+        for saved in outputs:
+            save(app, saved, notes)
     finally:
         try:
-            # Quit only an instance this script alone was using.
-            if app.Documents.Count == 0:
-                app.Quit(WD_DO_NOT_SAVE)
-                del app
+            quitting = word_app.finish(app, session, work)
+            del app
+            if quitting:
                 still_running = wait_for_exit(ours)
         finally:
             # Restored even so: a Word still running may write its user
@@ -475,13 +692,13 @@ def write(win32, work: Path) -> int:
         )
         return 1
     needles = personal_strings(signers)
-    problems = [p for saved, _ in outputs for p in leaks(saved.name, saved.read_bytes(), needles)]
+    problems = [p for saved in outputs for p in leaks(saved.name, saved.read_bytes(), needles)]
     if problems:
         print("\n".join(problems))
         print("not written: a file would carry personal information")
         return 1
     OUT.mkdir(parents=True, exist_ok=True)
-    for saved, _ in outputs:
+    for saved in outputs:
         shutil.copyfile(saved, OUT / saved.name)
         print(f"wrote {(OUT / saved.name).relative_to(ROOT).as_posix()} ({saved.stat().st_size} bytes)")
     for n in notes:
@@ -490,4 +707,4 @@ def write(win32, work: Path) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

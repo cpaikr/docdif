@@ -9,7 +9,8 @@
 //! later paragraph's properties (unverified: TODO.md). With no paragraph to
 //! join, it is dropped if none of its text is left. Inserted and deleted
 //! table rows are kept or dropped the same way, and a table left with no
-//! rows is dropped. Formatting revisions are counted and otherwise ignored.
+//! rows is dropped. Formatting revisions are counted and otherwise ignored,
+//! but for a paragraph's style and numbering (below).
 //!
 //! Stories: the body, then the header and footer parts the sections name,
 //! then footnotes and endnotes (separators skipped), each read with the
@@ -36,6 +37,12 @@
 //! begin ignored, so it cannot hide or mark as computed all that follows;
 //! so is a complex field begun in a `w:fldSimple` and not ended there.
 //!
+//! Numbering: a paragraph's list and level come from its properties or its
+//! style's as it is read, and its label once every story is
+//! ([`super::numbering`]). In the rejected view a paragraph with a tracked
+//! change to its properties (`w:pPrChange`) takes its style, outline level,
+//! and numbering from the properties before the change, as Word does.
+//!
 //! Pictures are identified by a hash of their image part's bytes, through
 //! the relationship their `a:blip` (or VML `v:imagedata`) names; a linked
 //! picture by its target. An image part is read only for a picture kept in
@@ -50,9 +57,10 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use super::model::{
-    Block, Cell, Document, Field, HeaderType, Image, Location, Note, NoteKind, NoteRef, Paragraph, Revision,
-    RevisionKind, Row, Section, Story, Style, Table, TextBox, View, all_paragraphs,
+    Block, Cell, Document, Field, HeaderType, Image, Location, Note, NoteKind, NoteRef, NumberingProperties, Paragraph,
+    Revision, RevisionKind, Row, Section, Story, Style, Table, TextBox, View, all_paragraphs,
 };
+use super::numbering::Definitions;
 use crate::align::fnv;
 use crate::package::{Limits, Package, Relationship};
 use crate::xml::{Element, Event, Parser};
@@ -135,7 +143,15 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
         Some(part) => {
             pkg.read_text(&part)?.map(|t| read_styles(&t, &part, limits.max_records)).transpose()?.unwrap_or_default()
         }
-        None => Vec::new(),
+        None => Styles::default(),
+    };
+    let (definitions, list_records) = match part_of("numbering") {
+        Some(part) => pkg
+            .read_text(&part)?
+            .map(|t| Definitions::read(&t, &part, limits.max_records))
+            .transpose()?
+            .unwrap_or_default(),
+        None => Default::default(),
     };
     let even_and_odd = match part_of("settings") {
         Some(part) => pkg.read_text(&part)?.map(|t| even_and_odd_headers(&t, &part)).transpose()?.unwrap_or(false),
@@ -151,6 +167,8 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
     let pkg = RefCell::new(pkg);
     let load = Box::new(|target: &str| pkg.borrow_mut().read_bytes(target));
     let mut reader = Reader::new(view, &styles, limits.max_records, load);
+    reader.count(list_records)?;
+    reader.style_numbers = definitions.style_numbers(&styles.paragraph, styles.numbering);
     reader.images = image_relationships(&rels);
     let body = reader.document(&mut Parser::new(&text, &main))?;
 
@@ -224,7 +242,7 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
     let revisions = std::mem::take(&mut reader.revisions);
     // The reader borrows the styles, which the document takes.
     drop(reader);
-    Ok(Document {
+    let mut doc = Document {
         view,
         body,
         sections,
@@ -233,12 +251,15 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
         even_and_odd,
         footnotes,
         endnotes,
-        styles,
+        styles: styles.paragraph,
         revisions,
         not_compared,
+        unlabelled: Vec::new(),
         comments,
         macros,
-    })
+    };
+    doc.unlabelled = definitions.number(&mut doc)?;
+    Ok(doc)
 }
 
 /// The notes a reference in this view names: from the body (table cells
@@ -305,7 +326,7 @@ fn even_and_odd_headers(text: &str, part: &str) -> Result<bool, Error> {
 }
 
 /// An on/off property: on unless its value says off.
-fn is_on(e: &Element) -> bool {
+pub(super) fn is_on(e: &Element) -> bool {
     !matches!(e.attr("val"), Some("0" | "false" | "off"))
 }
 
@@ -314,25 +335,79 @@ fn too_many(max: usize) -> Error {
     Error::new(
         ErrorCode::InvalidArchive,
         format!(
-            "the document holds more than {max} styles, paragraphs, runs, tables, rows, cells, and tracked changes"
+            "the document holds more than {max} styles, lists, paragraphs, runs, tables, rows, cells, and tracked \
+             changes"
         ),
     )
 }
 
-/// Paragraph styles, with outline levels; each kept style is one of the
-/// document's `max_records`.
-fn read_styles(text: &str, part: &str, max_records: usize) -> Result<Vec<Style>, Error> {
+/// The styles part.
+#[derive(Default)]
+struct Styles {
+    /// The paragraph styles, with outline levels and numbering.
+    paragraph: Vec<Style>,
+    /// Whether each character style hides text: `None` when neither it nor
+    /// a style it is based on says.
+    character: HashMap<String, Option<bool>>,
+    /// The document defaults' numbering (`w:pPrDefault`) and hidden text
+    /// (`w:rPrDefault`).
+    numbering: NumberingProperties,
+    hidden: bool,
+    /// The paragraph and character styles read, those of one id each.
+    read: usize,
+}
+
+/// How many styles a chain of `w:basedOn` is followed through for hidden
+/// text.
+const MAX_BASES: usize = 64;
+
+/// Whether each style in `styles` hides text, itself or through those it is
+/// based on.
+fn hides(styles: &[Style]) -> HashMap<String, Option<bool>> {
+    // The first style of an id, as elsewhere.
+    let by_id: HashMap<&str, &Style> = styles.iter().rev().map(|s| (s.id.as_str(), s)).collect();
+    let hidden = |s: &Style| {
+        let chain = std::iter::successors(Some(s), |s| by_id.get(s.based_on.as_deref()?).copied());
+        chain.take(MAX_BASES).find_map(|s| s.hidden)
+    };
+    by_id.iter().map(|(id, s)| ((*id).to_owned(), hidden(s))).collect()
+}
+
+/// Reads the styles part; each style docdif uses is one of the document's
+/// `max_records`.
+fn read_styles(text: &str, part: &str, max_records: usize) -> Result<Styles, Error> {
     let mut p = Parser::new(text, part);
-    let mut out = Vec::new();
+    let mut out = Styles::default();
+    let mut character = Vec::new();
     loop {
         match p.next()? {
+            Event::Start(e) if e.name == "docDefaults" => {
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match p.next()? {
+                        Event::Start(c) => {
+                            depth += 1;
+                            match c.name.as_str() {
+                                "numId" | "ilvl" => out.numbering.read(&c),
+                                "vanish" => out.hidden = is_on(&c),
+                                _ => {}
+                            }
+                        }
+                        Event::End(_) => depth -= 1,
+                        Event::Text(_) => {}
+                        Event::Eof => return Err(ends_early()),
+                    }
+                }
+            }
             Event::Start(e) if e.name == "style" => {
-                let paragraph = e.attr("type") == Some("paragraph");
+                let kind = e.attr("type").unwrap_or_default().to_owned();
                 let mut style = Style {
                     id: e.attr("styleId").unwrap_or_default().to_owned(),
                     name: String::new(),
                     based_on: None,
                     outline: None,
+                    numbering: NumberingProperties::default(),
+                    hidden: None,
                     default: matches!(e.attr("default"), Some("1" | "true" | "on")),
                 };
                 let mut depth = 1usize;
@@ -344,6 +419,8 @@ fn read_styles(text: &str, part: &str, max_records: usize) -> Result<Vec<Style>,
                                 "name" => c.attr("val").unwrap_or_default().clone_into(&mut style.name),
                                 "basedOn" => style.based_on = c.attr("val").map(str::to_owned),
                                 "outlineLvl" => style.outline = Some(outline_level(&c)),
+                                "numId" | "ilvl" => style.numbering.read(&c),
+                                "vanish" => style.hidden = Some(is_on(&c)),
                                 // An earlier version's properties.
                                 "pPrChange" | "rPrChange" => {
                                     p.skip_element()?;
@@ -357,17 +434,26 @@ fn read_styles(text: &str, part: &str, max_records: usize) -> Result<Vec<Style>,
                         Event::Eof => return Err(Error::new(ErrorCode::InvalidXml, format!("{part} ends early"))),
                     }
                 }
-                if paragraph && !style.id.is_empty() {
+                let kept = match kind.as_str() {
+                    "paragraph" => Some(&mut out.paragraph),
+                    "character" => Some(&mut character),
+                    _ => None,
+                };
+                if let Some(kept) = kept.filter(|_| !style.id.is_empty()) {
                     if style.name.is_empty() {
                         style.name.clone_from(&style.id);
                     }
-                    if out.len() >= max_records {
+                    kept.push(style);
+                    out.read += 1;
+                    if out.read > max_records {
                         return Err(too_many(max_records));
                     }
-                    out.push(style);
                 }
             }
-            Event::Eof => return Ok(out),
+            Event::Eof => {
+                out.character = hides(&character);
+                return Ok(out);
+            }
             _ => {}
         }
     }
@@ -407,7 +493,39 @@ struct Raw {
 struct Mark {
     inserted: bool,
     deleted: bool,
+    look: Look,
     section: Option<RawSection>,
+}
+
+/// What a run's or paragraph mark's own properties say of hidden text.
+#[derive(Default, Clone, Copy)]
+struct Look {
+    /// `w:vanish`.
+    direct: Option<bool>,
+    /// That of its character style (`w:rStyle`).
+    character: Option<bool>,
+}
+
+/// The properties of a paragraph docdif reads (`w:pPr`), its own only.
+#[derive(Default)]
+struct Properties {
+    style: Option<String>,
+    /// `Some(None)` when the paragraph itself says body text (level 9).
+    #[allow(clippy::option_option, reason = "unset, set to body text, or set to a level")]
+    outline: Option<Option<u8>>,
+    numbering: NumberingProperties,
+}
+
+impl Properties {
+    /// Reads an element `depth` deep in the `w:pPr`, its children at 1.
+    fn read(&mut self, e: &Element, depth: usize) {
+        match e.name.as_str() {
+            "pStyle" if depth == 1 => self.style = e.attr("val").map(str::to_owned),
+            "outlineLvl" if depth == 1 => self.outline = Some(outline_level(e)),
+            "numId" | "ilvl" if depth == 2 => self.numbering.read(e),
+            _ => {}
+        }
+    }
 }
 
 /// A section's properties as read, with its header and footer references
@@ -551,13 +669,24 @@ struct Found {
 }
 
 /// The error for a part that ends inside an element.
-fn ends_early() -> Error {
+pub(super) fn ends_early() -> Error {
     Error::new(ErrorCode::InvalidXml, "a document part ends early")
 }
 
 struct Reader<'s> {
     view: View,
-    styles: &'s [Style],
+    styles: &'s Styles,
+    /// The numbering each paragraph style gives, by id.
+    style_numbers: HashMap<String, NumberingProperties>,
+    /// The style of a paragraph that names none.
+    default_style: Option<&'s str>,
+    /// Whether each paragraph style hides text, by id.
+    style_hidden: HashMap<String, Option<bool>>,
+    /// That of the style of the paragraph being read.
+    paragraph_hidden: Option<bool>,
+    /// Bytes of hidden text (`w:vanish`) kept so far in the paragraph being
+    /// read.
+    hidden: usize,
     revisions: Vec<Revision>,
     /// Counts of what is not compared, by name.
     found: BTreeMap<&'static str, usize>,
@@ -695,10 +824,15 @@ fn is_computed(instruction: &str) -> bool {
 }
 
 impl<'s> Reader<'s> {
-    fn new(view: View, styles: &'s [Style], max_records: usize, load: Load<'s>) -> Self {
+    fn new(view: View, styles: &'s Styles, max_records: usize, load: Load<'s>) -> Self {
         Reader {
             view,
             styles,
+            style_numbers: HashMap::new(),
+            default_style: styles.paragraph.iter().find(|s| s.default).map(|s| s.id.as_str()),
+            style_hidden: hides(&styles.paragraph),
+            paragraph_hidden: None,
+            hidden: 0,
             revisions: Vec::new(),
             found: BTreeMap::new(),
             sections: Vec::new(),
@@ -706,8 +840,8 @@ impl<'s> Reader<'s> {
             written_tables: 0,
             at: Location::Paragraph { paragraph: 0 },
             awaiting: Vec::new(),
-            // The styles kept are records too.
-            records: styles.len(),
+            // The styles read are records too.
+            records: styles.read,
             max_records,
             fields: Fields::default(),
             field_begins: 0,
@@ -800,7 +934,12 @@ impl<'s> Reader<'s> {
     }
 
     fn record(&mut self) -> Result<(), Error> {
-        self.records += 1;
+        self.count(1)
+    }
+
+    /// Counts `n` records against the limit.
+    fn count(&mut self, n: usize) -> Result<(), Error> {
+        self.records += n;
         if self.records > self.max_records {
             return Err(too_many(self.max_records));
         }
@@ -1098,9 +1237,42 @@ impl<'s> Reader<'s> {
         }
     }
 
-    /// Counts formatting revisions inside the element just started.
-    fn scan_format_changes(&mut self, p: &mut Parser<'_>) -> Result<(), Error> {
+    /// Reads what one of a run's properties says of hidden text.
+    fn look(&self, e: &Element, look: &mut Look) {
+        match e.name.as_str() {
+            "vanish" => look.direct = Some(is_on(e)),
+            "rStyle" => look.character = e.attr("val").and_then(|id| self.styles.character.get(id).copied().flatten()),
+            _ => {}
+        }
+    }
+
+    /// Whether text of this look in the paragraph being read is hidden. A
+    /// paragraph style and a character style that both hide it show it: the
+    /// property toggles between them, and the document default counts only
+    /// where neither says anything.
+    fn is_hidden(&self, look: Look) -> bool {
+        look.direct.unwrap_or_else(|| match (self.paragraph_hidden, look.character) {
+            (None, None) => self.styles.hidden,
+            (a, b) => (a == Some(true)) != (b == Some(true)),
+        })
+    }
+
+    /// The paragraph style a paragraph takes: the one it names, or, when it
+    /// names none or one that is not there, the default one.
+    fn style_of<'a>(&'a self, named: Option<&'a str>) -> Option<&'a str> {
+        named.filter(|id| self.style_hidden.contains_key(*id)).or(self.default_style)
+    }
+
+    /// Whether that style hides text.
+    fn hidden_by_style(&self, named: Option<&str>) -> Option<bool> {
+        self.style_of(named).and_then(|id| self.style_hidden.get(id).copied().flatten())
+    }
+
+    /// Counts formatting revisions inside the element just started. Returns
+    /// what the properties say of hidden text.
+    fn scan_format_changes(&mut self, p: &mut Parser<'_>) -> Result<Look, Error> {
         let mut depth = 1usize;
+        let mut look = Look::default();
         loop {
             match p.next()? {
                 Event::Start(e) => {
@@ -1109,12 +1281,13 @@ impl<'s> Reader<'s> {
                         p.skip_element()?;
                     } else {
                         depth += 1;
+                        self.look(&e, &mut look);
                     }
                 }
                 Event::End(_) => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok(());
+                        return Ok(look);
                     }
                 }
                 Event::Text(_) => {}
@@ -1126,13 +1299,17 @@ impl<'s> Reader<'s> {
     fn paragraph(&mut self, p: &mut Parser<'_>) -> Result<Raw, Error> {
         self.record()?;
         let mut paragraph = Paragraph::default();
-        // Some(None): the paragraph itself says body text (level 9).
-        let mut own_outline: Option<Option<u8>> = None;
+        let mut own = Properties::default();
         let mut mark = Mark::default();
+        // Paragraphs nest, through text boxes.
+        let hidden_around = std::mem::take(&mut self.hidden);
+        let by_default = self.hidden_by_style(None);
+        let paragraph_around = std::mem::replace(&mut self.paragraph_hidden, by_default);
         loop {
             match p.next()? {
                 Event::Start(e) if e.name == "pPr" => {
-                    self.paragraph_properties(p, &mut paragraph, &mut own_outline, &mut mark)?;
+                    self.paragraph_properties(p, &mut own, &mut mark)?;
+                    self.paragraph_hidden = self.hidden_by_style(own.style.as_deref());
                 }
                 Event::Start(e) => self.inline(p, &e, !self.discarding, &mut paragraph, &mut Vec::new())?,
                 Event::End(_) => break,
@@ -1140,7 +1317,18 @@ impl<'s> Reader<'s> {
                 Event::Eof => return Err(ends_early()),
             }
         }
-        paragraph.outline = own_outline.unwrap_or_else(|| self.style_outline(paragraph.style.as_deref()));
+        // Word shows and counts no paragraph that is all hidden, its mark
+        // included.
+        let all_hidden =
+            self.is_hidden(mark.look) && self.hidden == paragraph.text.len() && paragraph.pictures.is_empty();
+        self.hidden = hidden_around;
+        self.paragraph_hidden = paragraph_around;
+        paragraph.style = own.style;
+        paragraph.outline = own.outline.unwrap_or_else(|| self.style_outline(paragraph.style.as_deref()));
+        if !all_hidden {
+            let inherited = self.style_of(paragraph.style.as_deref()).and_then(|id| self.style_numbers.get(id));
+            paragraph.numbering = own.numbering.or(inherited.copied().unwrap_or(self.styles.numbering)).resolve();
+        }
         let joins_next = match self.view {
             View::Accept => mark.deleted,
             View::Reject => mark.inserted,
@@ -1149,6 +1337,7 @@ impl<'s> Reader<'s> {
         // and takes the next one's properties, as when a section break is
         // deleted in Word (unverified: TODO.md "Verification").
         if let Some(section) = mark.section.filter(|_| !joins_next) {
+            paragraph.ends_section = true;
             self.sections.push(section);
         }
         Ok(Raw { paragraph, joins_next })
@@ -1157,10 +1346,8 @@ impl<'s> Reader<'s> {
     /// The outline level a paragraph takes from its style chain, or the
     /// default paragraph style's.
     fn style_outline(&self, id: Option<&str>) -> Option<u8> {
-        let mut style = match id {
-            Some(id) => self.styles.iter().find(|s| s.id == id),
-            None => self.styles.iter().find(|s| s.default),
-        };
+        let find = |id: &str| self.styles.paragraph.iter().find(|s| s.id == id);
+        let mut style = self.style_of(id).and_then(find);
         for _ in 0..16 {
             let s = style?;
             // An explicit level, body text (9) included, ends the lookup.
@@ -1170,32 +1357,23 @@ impl<'s> Reader<'s> {
             if let Some(level) = s.name.strip_prefix("heading ").and_then(|n| n.parse::<u8>().ok()) {
                 return (1..=9).contains(&level).then(|| level - 1);
             }
-            style = s.based_on.as_deref().and_then(|b| self.styles.iter().find(|x| x.id == b));
+            style = s.based_on.as_deref().and_then(find);
         }
         None
     }
 
-    #[allow(clippy::option_option, reason = "unset, set to body text (`Some(None)`), or set to a level")]
-    fn paragraph_properties(
-        &mut self,
-        p: &mut Parser<'_>,
-        paragraph: &mut Paragraph,
-        outline: &mut Option<Option<u8>>,
-        mark: &mut Mark,
-    ) -> Result<(), Error> {
+    /// A paragraph's `w:pPr`, just started: as it is in this view.
+    fn paragraph_properties(&mut self, p: &mut Parser<'_>, own: &mut Properties, mark: &mut Mark) -> Result<(), Error> {
         let mut depth = 1usize;
         let mut in_rpr = false;
-        let (mut num_id, mut level) = (None, 0u8);
+        let mut before = None;
         loop {
             match p.next()? {
                 Event::Start(e) => {
                     depth += 1;
                     match e.name.as_str() {
-                        "pStyle" if depth == 2 => paragraph.style = e.attr("val").map(str::to_owned),
-                        "outlineLvl" if depth == 2 => *outline = Some(outline_level(&e)),
-                        "numId" => num_id = e.attr("val").map(str::to_owned),
-                        "ilvl" => level = e.attr("val").and_then(|v| v.parse().ok()).unwrap_or(0),
                         "rPr" if depth == 2 => in_rpr = true,
+                        "vanish" | "rStyle" if in_rpr && depth == 3 => self.look(&e, &mut mark.look),
                         "ins" | "del" | "moveFrom" | "moveTo" if in_rpr && depth == 3 => {
                             // A mark may be both inserted and deleted: it is
                             // gone in either view.
@@ -1212,12 +1390,17 @@ impl<'s> Reader<'s> {
                             mark.section = Some(self.section_properties(p)?);
                             depth -= 1;
                         }
+                        "pPrChange" if self.view == View::Reject => {
+                            self.revision(RevisionKind::Format, &e, String::new())?;
+                            before = Some(old_properties(p)?);
+                            depth -= 1;
+                        }
                         name if is_format_change(name) => {
                             self.revision(RevisionKind::Format, &e, String::new())?;
                             p.skip_element()?;
                             depth -= 1;
                         }
-                        _ => {}
+                        _ => own.read(&e, depth - 1),
                     }
                 }
                 Event::End(name) => {
@@ -1233,8 +1416,9 @@ impl<'s> Reader<'s> {
                 Event::Eof => return Err(ends_early()),
             }
         }
-        // numId 0 removes numbering.
-        paragraph.numbering = num_id.filter(|id| id != "0").map(|id| (id, level));
+        if let Some(before) = before {
+            *own = before;
+        }
         Ok(())
     }
 
@@ -1257,7 +1441,11 @@ impl<'s> Reader<'s> {
         match e.name.as_str() {
             "r" => {
                 self.record()?;
-                self.run(p, keep, para, open)?;
+                let start = para.text.len();
+                let look = self.run(p, keep, para, open)?;
+                if self.is_hidden(look) {
+                    self.hidden += para.text.len() - start;
+                }
             }
             name if container_kind(name).is_some() => {
                 let kind = container_kind(name).expect("checked");
@@ -1417,14 +1605,15 @@ impl<'s> Reader<'s> {
         }
     }
 
-    /// A run's content.
+    /// A run's content. Returns what its properties say of hidden text.
     fn run(
         &mut self,
         p: &mut Parser<'_>,
         keep: bool,
         para: &mut Paragraph,
         open: &mut [(RevisionKind, String)],
-    ) -> Result<(), Error> {
+    ) -> Result<Look, Error> {
+        let mut look = Look::default();
         let mut chose = false;
         let mut depth = 1usize;
         loop {
@@ -1475,7 +1664,7 @@ impl<'s> Reader<'s> {
                         }
                         p.skip_element()?;
                     }
-                    "rPr" => self.scan_format_changes(p)?,
+                    "rPr" => look = self.scan_format_changes(p)?,
                     "drawing" | "pict" | "object" => self.drawing(p, &e.name, keep, para)?,
                     // Markup compatibility: the first choice, or the
                     // fallback when there is no choice.
@@ -1492,7 +1681,7 @@ impl<'s> Reader<'s> {
                 Event::End(_) => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok(());
+                        return Ok(look);
                     }
                 }
                 Event::Text(_) => {}
@@ -1631,7 +1820,9 @@ impl<'s> Reader<'s> {
                             table.rows.push(row);
                         }
                     }
-                    "tblPr" => self.scan_format_changes(p)?,
+                    "tblPr" => {
+                        self.scan_format_changes(p)?;
+                    }
                     "tblGrid" => columns = Some(self.grid_columns(p)?).filter(|n| *n > 0),
                     // Content controls and custom XML may wrap rows; read
                     // them as rows of this table.
@@ -1818,6 +2009,25 @@ impl<'s> Reader<'s> {
     }
 }
 
+/// The properties a `w:pPrChange` (just started) says a paragraph had.
+fn old_properties(p: &mut Parser<'_>) -> Result<Properties, Error> {
+    let mut out = Properties::default();
+    let mut depth = 0usize;
+    loop {
+        match p.next()? {
+            // The w:pPr is at depth 0, its children at 1.
+            Event::Start(e) => {
+                out.read(&e, depth);
+                depth += 1;
+            }
+            Event::End(_) if depth == 0 => return Ok(out),
+            Event::End(_) => depth -= 1,
+            Event::Text(_) => {}
+            Event::Eof => return Err(ends_early()),
+        }
+    }
+}
+
 /// Word's most grid columns in a table.
 const MAX_COLUMNS: u32 = 63;
 
@@ -1851,7 +2061,7 @@ mod tests {
     use crate::{Error, ErrorCode};
 
     fn body_of(xml: &str) -> Result<usize, Error> {
-        Reader::new(View::Accept, &[], 100, Box::new(|_| Ok(None)))
+        Reader::new(View::Accept, Box::leak(Box::default()), 100, Box::new(|_| Ok(None)))
             .document(&mut Parser::new(xml, "word/document.xml"))
             .map(|b| b.len())
     }

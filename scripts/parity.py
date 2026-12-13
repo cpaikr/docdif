@@ -73,6 +73,8 @@ def docdif_blocks(exe: str, path: str) -> tuple[list | None, int]:
 
 
 def main(argv: list[str]) -> int:
+    # A piped stdout otherwise takes the system code page.
+    sys.stdout.reconfigure(encoding="utf-8")
     show = "--show" in argv
     args = [a for a in argv if a != "--show"]
     if not args:
