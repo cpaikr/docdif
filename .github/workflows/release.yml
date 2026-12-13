@@ -72,10 +72,15 @@ jobs:
           fi
       - name: Package
         shell: bash
+        # The licences of what docdif.exe links ask that their notices go
+        # with it: the crates' from scripts/notices.py, and the standard
+        # library's as the toolchain ships them.
         run: |
           name=docdif-${GITHUB_REF_NAME}-${TARGET}
           mkdir "$name"
           cp "target/$TARGET/release/docdif.exe" README.md LICENSE.md "$name"/
+          python scripts/notices.py "$name/THIRD-PARTY-NOTICES.txt"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$name/RUST-NOTICES.html"
           7z a "$name.zip" "$name" >/dev/null
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

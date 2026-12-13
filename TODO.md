@@ -10,11 +10,6 @@ holds what is left. Remove an item when it lands.
   archive, and that `docdif version --check` then reports `equal` and
   `complete`. An earlier check may have cached `no_stable_release` for a
   day.
-- **Licence notices in the archive:** it holds `docdif.exe`, `README.md`,
-  and `LICENSE.md`, as pptdif's does. The linked libraries' licences (MIT,
-  Apache-2.0, ISC, BSD-3-Clause, Zlib, CDLA-Permissive-2.0) allow shipping
-  under Elastic-2.0 but ask that their notices go with the binary. Decide
-  whether to add a generated notices file, for the siblings too.
 - **`.doc`, `.rtf`, and password-protected files through Word:** decided in
   PLAN.md ("File types") but in no milestone and not built. Such inputs fail
   with `unsupported_format` (an `.rtf` with `invalid_archive`), and the
@@ -121,7 +116,11 @@ there too, from M5's review: `version --check` asks during the cooldown; a
 missing answer says why; another process's attempt is given 5 seconds;
 tests ask the local origin without a proxy; the release links the C runtime
 statically, takes only plain versions on main, runs the tests, and is made
-by one `gh release create --verify-tag`, so a re-run is safe.
+by one `gh release create --verify-tag`, so a re-run is safe. From its
+CodeRabbit review: the release archive carries the linked libraries'
+licence notices (`scripts/notices.py`); a check is reported as of its end,
+not its start; the cache read is capped; saving uses a new temporary name
+and leaves an entry that is not a regular file alone.
 
 ## Verification
 

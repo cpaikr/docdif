@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Repository checks: Rust format/lint/tests, a CLI smoke run of the built
-executable, the agent skill against that executable's help, and the package
-structure of every public fixture.
+executable, the agent skill against that executable's help, the licence
+notices for the release archive, and the package structure of every public
+fixture.
 
 Usage: python scripts/check.py
 
@@ -289,6 +290,21 @@ def skill() -> None:
         fail(f"skill: the evals could not be read: {type(e).__name__}: {e}")
     if len(errors) == before:
         print(f"ok   skill ({len(ids)} evals)")
+
+
+def licence_notices() -> None:
+    """The release archive's notices can be written: every linked crate
+    carries its licence."""
+    with tempfile.TemporaryDirectory() as folder:
+        out = Path(folder, "notices.txt")
+        proc = subprocess.run([sys.executable, str(ROOT / "scripts/notices.py"), str(out)], cwd=ROOT, capture_output=True)
+        if proc.returncode != 0:
+            fail(f"licence notices: {proc.stderr.decode('utf-8', 'replace').strip()}")
+        # One crate of the document library, one of the update check's.
+        elif not all(re.search(rf"^{name} \d", out.read_text(encoding="utf-8"), re.M) for name in ("quick-xml", "ureq")):
+            fail("licence notices: a linked crate is not listed")
+        else:
+            print("ok   licence notices")
 
 
 def write_example(example: str, out: Path) -> bool:
@@ -583,6 +599,7 @@ def main() -> int:
     run_cargo()
     cli_smoke()
     skill()
+    licence_notices()
     docs = fixtures()
     parity(docs)
     word_parity(docs)

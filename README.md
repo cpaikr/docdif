@@ -87,6 +87,7 @@ turn checks off. What is contacted, sent, and cached:
 | `fixtures/word/` | Word-saved documents with invented content |
 | `fixtures/private/` | Real documents for local checks; git-ignored |
 | `scripts/check.py` | All repository checks |
+| `scripts/notices.py` | Writes the linked crates' licence notices for the release archive |
 | `scripts/word_fixture.py` | Has Word write `fixtures/word/` (Windows, Word, pywin32) |
 | `scripts/parity.py`, `scripts/revision_parity.py`, `scripts/numbering_parity.py` | Oracles: python-docx text, Word's Accept and Reject All, Word's list labels |
 
@@ -108,4 +109,6 @@ own.
 
 ## Licence
 
-[Elastic License 2.0](LICENSE.md).
+[Elastic License 2.0](LICENSE.md). A release archive also holds the licence
+notices of the libraries `docdif.exe` links: `THIRD-PARTY-NOTICES.txt`, and
+`RUST-NOTICES.html` for the Rust standard library.

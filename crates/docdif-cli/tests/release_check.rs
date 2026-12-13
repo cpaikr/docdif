@@ -535,7 +535,8 @@ fn a_report_written_over_the_cache_file_is_left_alone() {
 
 #[cfg(unix)]
 #[test]
-fn a_named_pipe_in_place_of_the_cache_does_not_block() {
+fn a_named_pipe_in_place_of_the_cache_is_left_alone() {
+    use std::os::unix::fs::FileTypeExt as _;
     let fixture = Fixture::new();
     std::fs::create_dir_all(fixture.cache_directory()).unwrap();
     assert!(Command::new("mkfifo").arg(fixture.cache_file()).status().unwrap().success());
@@ -549,5 +550,9 @@ fn a_named_pipe_in_place_of_the_cache_does_not_block() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let value = success(&child.wait_with_output().unwrap());
-    assert!(value["advisories"][0]["check"]["problems"][0].as_str().unwrap().contains("not a regular file"), "{value}");
+    let problems = value["advisories"][0]["check"]["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{value}");
+    assert!(problems[0].as_str().unwrap().contains("not a regular file"), "{value}");
+    assert!(std::fs::metadata(fixture.cache_file()).unwrap().file_type().is_fifo(), "the pipe is not replaced");
+    assert_eq!(fixture.requests(), 0, "nothing can be cached, so nothing is asked");
 }

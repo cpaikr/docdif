@@ -68,6 +68,7 @@
 
 - `python scripts/check.py` runs `cargo fmt`, `clippy` (pedantic, warnings
   denied), `test`, a CLI smoke run, a check of the skill against the CLI's
-  help, and a package-structure check of the synthetic and Word-saved
-  fixtures (also opened with python-docx when it is installed).
+  help, the release archive's licence notices, and a package-structure
+  check of the synthetic and Word-saved fixtures (also opened with
+  python-docx when it is installed).
 - Run it after any change to code, the skill, or fixtures.

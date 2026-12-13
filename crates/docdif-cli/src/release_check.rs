@@ -12,6 +12,7 @@
 
 use std::{
     fmt,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, SystemTime},
@@ -57,6 +58,8 @@ const ATTEMPT_SECONDS: u64 = 5;
 // comparison takes well under a second, so this is the most a check can add.
 const REFRESH_BUDGET: Duration = Duration::from_millis(1_500);
 const MAX_MANIFEST_BYTES: u64 = 64 << 10;
+// docdif writes well under 1 KiB; anything larger is not its cache.
+const MAX_CACHE_BYTES: u64 = 64 << 10;
 
 /// A plain `MAJOR.MINOR.PATCH` release version. Prerelease and build
 /// identities are deliberately unrepresentable: they are not stable releases.
@@ -352,11 +355,13 @@ fn run_check(settings: &Settings, mode: Mode, now: Timestamp) -> ReleaseCheck {
             last_failure_at: Some(now),
         };
         let persisted = directory
-            .is_some_and(|directory| save(directory, &attempt).map_err(|problem| problems.push(problem)).is_ok());
+            .is_some_and(|directory| save(directory, &attempt).map_err(|problem| add(&mut problems, problem)).is_ok());
         if persisted || mode == Mode::Explicit {
             record = attempt;
-            let now = refresh(settings, directory.filter(|_| persisted), &mut record, &mut problems, now);
-            return report(Some(&record), now, problems);
+            refresh(settings, directory.filter(|_| persisted), &mut record, &mut problems, now);
+            // The request took time, in which evidence may have become
+            // stale or another process may have saved newer evidence.
+            return report(Some(&record), now.max(Timestamp::now()), problems);
         }
     }
     let attempted = record.last_failure_at.filter(|attempt| within(*attempt, now, RETRY_COOLDOWN_SECONDS));
@@ -377,7 +382,7 @@ fn refresh(
     record: &mut CacheRecord,
     problems: &mut Vec<String>,
     now: Timestamp,
-) -> Timestamp {
+) {
     match fetch_within_budget(settings, now) {
         Ok(evidence) => {
             record.evidence = Some(evidence);
@@ -387,8 +392,7 @@ fn refresh(
             problems.push(problem);
             // A concurrent process may have saved fresh evidence since this
             // one loaded the cache; keep it rather than overwrite it. It was
-            // observed after `now`, so judge it, and report it, as of the
-            // time it was read.
+            // observed after `now`, so judge it as of the time it was read.
             if let Some(directory) = directory
                 && let Ok(current) = load(directory, settings.origin.as_deref())
             {
@@ -399,7 +403,7 @@ fn refresh(
                     .is_some_and(|evidence| within(evidence.observed_at, read_at, REFRESH_INTERVAL_SECONDS))
                 {
                     *record = current;
-                    return read_at;
+                    return;
                 }
             }
             // Otherwise the attempt already recorded `now` as the last failure.
@@ -408,9 +412,16 @@ fn refresh(
     if let Some(directory) = directory
         && let Err(problem) = save(directory, record)
     {
+        add(problems, problem);
+    }
+}
+
+/// Adds a problem not already there: reading and writing the cache can fail
+/// for the same reason.
+fn add(problems: &mut Vec<String>, problem: String) {
+    if !problems.contains(&problem) {
         problems.push(problem);
     }
-    now
 }
 
 fn refresh_due(record: &CacheRecord, now: Timestamp) -> bool {
@@ -638,20 +649,16 @@ fn assess_release(manifest: &Manifest, target: Option<&str>) -> Result<LatestRel
 /// Unreadable or corrupt cache is reported and treated as absent.
 fn load(directory: &Path, origin: Option<&str>) -> Result<CacheRecord, String> {
     let path = directory.join(CACHE_FILE);
-    // Only a regular file is read: opening a named pipe would block.
-    match std::fs::metadata(&path) {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!("Ignored the release check cache {}: it is not a regular file.", path.display()));
-        }
-        _ => {}
-    }
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    require_regular(&path)?;
+    let mut bytes = Vec::new();
+    match std::fs::File::open(&path).and_then(|file| file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)) {
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(CacheRecord::default()),
         Err(_) => return Err(format!("Could not read the release check cache {}.", path.display())),
-    };
-    let record: CacheRecord = serde_json::from_slice(&bytes)
-        .map_err(|_| format!("Ignored a corrupt release check cache {}; it will be replaced.", path.display()))?;
+    }
+    let record = if bytes.len() as u64 > MAX_CACHE_BYTES { None } else { serde_json::from_slice(&bytes).ok() };
+    let record: CacheRecord = record
+        .ok_or_else(|| format!("Ignored a corrupt release check cache {}; it will be replaced.", path.display()))?;
     // Evidence assessed for another target or origin says nothing about this
     // one.
     Ok(if record.target.as_deref() == TARGET && record.origin.as_deref() == origin {
@@ -662,18 +669,33 @@ fn load(directory: &Path, origin: Option<&str>) -> Result<CacheRecord, String> {
 }
 
 /// Atomic replace: concurrent processes may refresh redundantly but never
-/// read a partial file.
+/// read a partial file. The temporary file's name is always a new one, so
+/// nothing else in the directory is overwritten.
 fn save(directory: &Path, record: &CacheRecord) -> Result<(), String> {
     let path = directory.join(CACHE_FILE);
-    let temporary = directory.join(format!("{CACHE_FILE}.{}.tmp", std::process::id()));
+    require_regular(&path)?;
     let bytes = serde_json::to_vec(record).expect("cache record serializes");
-    let result = std::fs::create_dir_all(directory)
-        .and_then(|()| std::fs::write(&temporary, bytes))
-        .and_then(|()| std::fs::rename(&temporary, &path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let replace = || {
+        std::fs::create_dir_all(directory)?;
+        let mut temporary = tempfile::Builder::new().prefix(".docdif-").tempfile_in(directory)?;
+        temporary.write_all(&bytes)?;
+        // Not `persist`: on Windows it fails while another process has the
+        // cache open, which a rename does not.
+        let temporary = temporary.into_temp_path();
+        std::fs::rename(&temporary, &path)
+    };
+    replace().map_err(|_: std::io::Error| format!("Could not write the release check cache {}.", path.display()))
+}
+
+/// Refuses a cache entry docdif did not make: opening a named pipe would
+/// block, and saving would replace it. A missing entry is fine.
+fn require_regular(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            Err(format!("Ignored the release check cache {}: it is not a regular file.", path.display()))
+        }
+        _ => Ok(()),
     }
-    result.map_err(|_| format!("Could not write the release check cache {}.", path.display()))
 }
 
 #[cfg(test)]
@@ -871,10 +893,59 @@ mod tests {
         save(&directory, &tested()).unwrap();
         assert_eq!(load(&directory, None), Ok(CacheRecord::default()));
         assert_eq!(load(&directory, Some("http://127.0.0.1:1")), Ok(tested()));
-        // A cache entry that is not a regular file is never opened.
+        // A file larger than any cache is not read whole, even if it parses.
+        let mut padded = serde_json::to_vec(&tested()).unwrap();
+        padded.resize(usize::try_from(MAX_CACHE_BYTES).unwrap(), b' ');
+        std::fs::write(directory.join(CACHE_FILE), &padded).unwrap();
+        assert_eq!(load(&directory, Some("http://127.0.0.1:1")), Ok(tested()));
+        padded.push(b' ');
+        std::fs::write(directory.join(CACHE_FILE), &padded).unwrap();
+        assert!(load(&directory, Some("http://127.0.0.1:1")).unwrap_err().contains("corrupt"));
+        // A cache entry that is not a regular file is neither opened nor
+        // replaced.
         std::fs::remove_file(directory.join(CACHE_FILE)).unwrap();
         std::fs::create_dir(directory.join(CACHE_FILE)).unwrap();
         assert!(load(&directory, None).unwrap_err().contains("not a regular file"));
+        assert!(save(&directory, &tested()).unwrap_err().contains("not a regular file"));
+        assert!(directory.join(CACHE_FILE).is_dir());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn saving_touches_only_the_cache_and_replaces_one_being_read() {
+        let directory = temporary_directory("staging");
+        std::fs::create_dir_all(&directory).unwrap();
+        // The name a process id alone would give the temporary file.
+        let theirs = directory.join(format!("{CACHE_FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&theirs, "theirs").unwrap();
+        save(&directory, &CacheRecord::default()).unwrap();
+        // Another process may have the cache open at this moment.
+        let reader = std::fs::File::open(directory.join(CACHE_FILE)).unwrap();
+        let record = CacheRecord { target: TARGET.map(str::to_owned), ..CacheRecord::default() };
+        save(&directory, &record).unwrap();
+        drop(reader);
+        assert_eq!(load(&directory, None), Ok(record));
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2, "no temporary file stays");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn evidence_that_expires_during_the_request_is_reported_stale() {
+        let directory = temporary_directory("expiry");
+        // The check began 10 seconds ago, when the evidence had 5 left.
+        let began = Timestamp(Timestamp::now().0 - 10);
+        let observed_at = Timestamp(began.0 - REFRESH_INTERVAL_SECONDS + 5);
+        let record = CacheRecord {
+            target: TARGET.map(str::to_owned),
+            origin: None,
+            evidence: Some(Evidence { observed_at, latest: None }),
+            last_failure_at: None,
+        };
+        save(&directory, &record).unwrap();
+        let check = run_check(&settings(Ok(directory.clone())), Mode::Explicit, began);
+        assert_eq!(check.freshness, Freshness::Stale);
+        assert_eq!(check.last_refresh_failed_at, Some(began), "the cooldown still counts from the request");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
