@@ -5,8 +5,23 @@ holds what is left. Remove an item when it lands.
 
 ## Next
 
-- **M5:** the agent skill, the release workflow, and update checks
-  (PLAN.md).
+- **The first release:** the maintainer pushes the tag `v0.0.1` (AGENTS.md,
+  "Release"). `release.yml` has never run; check its first run, the
+  archive, and that `docdif version --check` then reports `equal` and
+  `complete`. An earlier check may have cached `no_stable_release` for a
+  day.
+- **Licence notices in the archive:** it holds `docdif.exe`, `README.md`,
+  and `LICENSE.md`, as pptdif's does. The linked libraries' licences (MIT,
+  Apache-2.0, ISC, BSD-3-Clause, Zlib, CDLA-Permissive-2.0) allow shipping
+  under Elastic-2.0 but ask that their notices go with the binary. Decide
+  whether to add a generated notices file, for the siblings too.
+- **`.doc`, `.rtf`, and password-protected files through Word:** decided in
+  PLAN.md ("File types") but in no milestone and not built. Such inputs fail
+  with `unsupported_format` (an `.rtf` with `invalid_archive`), and the
+  skill asks for a `.docx` copy. Give it a milestone or drop the decision.
+- **An independent run of the skill's evals** (`skills/docdif/evals/`): so
+  far only its author has followed them, and the trigger cases have not been
+  tried.
 - **The report on real documents:** it has been seen only on invented ones.
   Look at a long contract with large tables and pictures, and at a browser
   other than Edge.
@@ -98,6 +113,11 @@ round, because a tie between a shared word and a shared space made
 swapping the texts give different marks. In M2, `xml`'s `Parser` derives
 `Clone` so the reader can re-read a story whose field never ends; the
 siblings need this only if they adopt that rule.
+
+`release_check.rs` came from pptdif `716fa69` in M5. It keeps the request
+in the same file and has no `upgrade` to point at; the design is the same.
+Its tests that the request and the cache say nothing of the compared files,
+and that an oversized manifest is refused, are not in pptdif.
 
 ## Verification
 

@@ -5,6 +5,7 @@
 mod cli;
 mod commands;
 mod envelope;
+mod release_check;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
@@ -44,8 +45,8 @@ fn command_name(argv: &[String]) -> String {
 static PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// Replaces the default panic hook, which writes to stderr, for the whole
-/// process. The hook keeps the message and source location for `guarded`
-/// instead.
+/// process (the release check's helper thread included). The hook keeps
+/// the message and source location for `guarded` instead.
 fn capture_panics() {
     std::panic::set_hook(Box::new(|info| {
         if let Ok(mut slot) = PANIC.lock() {
@@ -77,6 +78,27 @@ fn on_command_stack<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static)
     let handle = thread.map_err(|e| format!("cannot start the command: {e}"))?;
     // `run` catches its own panics; a join error is one that escaped.
     handle.join().map_err(|_| "the command stopped unexpectedly".to_owned())
+}
+
+/// The files a successful run of `command` read or wrote, when it is one
+/// that checks for updates; the check never touches one of them. Only a
+/// comparison checks: help, `--version`, `version`, invalid invocations,
+/// and failures stay local, as do `inspect`, `text`, and `revisions`, which
+/// agents run in bulk while reading a document. `--format text` without
+/// `-o` prints plain text, which has no place for an advisory.
+fn update_check_files(command: &cli::Command) -> Option<Vec<std::path::PathBuf>> {
+    match command {
+        cli::Command::Compare { base, other, output, .. } => {
+            Some([Some(base), Some(other), output.as_ref()].into_iter().flatten().cloned().collect())
+        }
+        _ => None,
+    }
+}
+
+/// The update advisories to attach. A bug in the check costs the advisory,
+/// never the command.
+fn update_advisories(files: &[std::path::PathBuf]) -> Vec<serde_json::Value> {
+    guarded(|| release_check::incidental_advisory(files)).ok().flatten().into_iter().collect()
 }
 
 fn main() -> ExitCode {
@@ -111,13 +133,16 @@ fn main() -> ExitCode {
     };
     let name = cli.command.name();
     let pretty = cli.pretty;
+    let checks = update_check_files(&cli.command);
     match on_command_stack(move || guarded(|| commands::run(cli.command)))
         .and_then(|result| result)
         .unwrap_or_else(|detail| Err(Failure::internal(&detail)))
     {
         Ok(commands::Output::Text(text)) => finish(&text, ExitCode::SUCCESS),
         Ok(commands::Output::Json { result, warnings }) => {
-            finish(&Envelope::success(name, result, &warnings).render(pretty), ExitCode::SUCCESS)
+            let envelope = Envelope::success(name, result, &warnings)
+                .with_advisories(checks.map_or_else(Vec::new, |files| update_advisories(&files)));
+            finish(&envelope.render(pretty), ExitCode::SUCCESS)
         }
         Err(failure) => finish(&Envelope::failure(name, &failure).render(pretty), ExitCode::from(failure.exit_code())),
     }

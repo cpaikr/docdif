@@ -229,10 +229,13 @@ pub fn run(command: Command) -> Result<Output, Failure> {
             });
             Ok(Output::Json { result: summary, warnings })
         }
-        Command::Version => Ok(Output::Json {
-            result: json!({"version": crate::VERSION, "contract": CONTRACT_VERSION}),
-            warnings: Vec::new(),
-        }),
+        Command::Version { check } => {
+            let mut result = json!({"version": crate::VERSION, "contract": CONTRACT_VERSION});
+            if check {
+                result["releaseCheck"] = to_json(&crate::release_check::explicit_check());
+            }
+            Ok(Output::Json { result, warnings: Vec::new() })
+        }
     }
 }
 

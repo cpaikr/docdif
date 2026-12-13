@@ -5,17 +5,32 @@ tables, footnotes, headers and footers, pictures, and page setup.
 Paragraphs are matched by content, so an inserted or moved clause is one
 change, not every paragraph after it. Agents read its JSON; people read
 its side-by-side HTML report. Word (`.docx`, `.docm`) comes first, then
-PDF, HWP, and HWPX. Its results never depend on Word; Word is used only
-to convert inputs the reader rejects, such as `.doc`, where it is installed.
+PDF, HWP, and HWPX. It does not need Word. A legacy `.doc`, an `.rtf`, or
+a password-protected file is refused: save it from Word as `.docx` first.
 
-**Status:** M4 is done: the body of a Word document (paragraphs, tables,
-tracked changes), its footnotes and endnotes, headers and footers, text
-boxes, pictures, and sections are read and compared, numbered paragraphs
-carry the label Word shows (제3조, 1.1, (a)), and what Word recomputes
-(page numbers, tables of contents, cross-references, dates, and the
-labels after an inserted clause) is counted apart. An HTML report shows
-the two documents side by side. The agent skill and the first release are
-next (M5). See [PLAN.md](PLAN.md).
+**Status:** the planned v1 (M0 to M5) is built; no release is published
+yet. The body of a Word document (paragraphs, tables, tracked changes), its
+footnotes and endnotes, headers and footers, text boxes, pictures, and
+sections are read and compared, numbered paragraphs carry the label Word
+shows (제3조, 1.1, (a)), and what Word recomputes (page numbers, tables of
+contents, cross-references, dates, and the labels after an inserted clause)
+is counted apart. Formatting and comments are not compared. See
+[PLAN.md](PLAN.md).
+
+## Installing
+
+Releases will carry one archive, for Windows x64: download it from the
+[Releases page](https://github.com/cpaikr/docdif/releases), extract
+`docdif.exe`, and put it on `PATH`. Until the first release, and on other
+platforms, build from source with Rust 1.88 or later and a C compiler:
+
+```sh
+cargo install --locked --git https://github.com/cpaikr/docdif docdif-cli
+```
+
+The agent skill is [`skills/docdif/`](skills/docdif/SKILL.md): copy the
+folder to where your agent reads skills. It teaches an agent which command
+to run and how to judge the result.
 
 ## Commands
 
@@ -45,17 +60,33 @@ has the details and examples.
   change whatever `--limit` says. It holds the documents' text and changed
   pictures, so it is as confidential as they are. [DESIGN.md](DESIGN.md)
   describes it.
-- `docdif version` prints the version and contract; `docdif --version`
-  prints the version.
+- `docdif version` prints the version and contract, and with `--check` how
+  it compares with the latest release; `docdif --version` prints the
+  version.
 
 `inspect`, `text`, and `compare` read tracked changes accepted by default;
 `--revisions reject` reads the text before them.
+
+### Update checks
+
+A `compare` that prints JSON asks GitHub for the latest release when its
+cached answer is a day old (a failed request is retried after an hour) and,
+when it has something to report, such as a newer release, adds an
+`advisories` list to the envelope. The result and exit status never change.
+The request goes to `github.com` and its release asset host, says nothing
+but docdif's version, and takes at most 1.5 seconds; the answer is cached
+under the user cache directory (`%LOCALAPPDATA%\docdif\cache` on Windows;
+`DOCDIF_CACHE_DIR` overrides it). Set `DOCDIF_NO_UPDATE_CHECK=1` to turn
+checks off. docdif never updates itself.
+
+### Files
 
 | Path | Purpose |
 |---|---|
 | `crates/docdif` | Library: document rules, no process I/O |
 | `crates/docdif-cli` | The `docdif` executable and the process contract |
 | `crates/docdif-fixtures` | Synthetic test documents from hand-written XML |
+| `skills/docdif/` | The agent skill and its evals |
 | `fixtures/word/` | Word-saved documents with invented content |
 | `fixtures/private/` | Real documents for local checks; git-ignored |
 | `scripts/check.py` | All repository checks |
@@ -64,14 +95,15 @@ has the details and examples.
 
 ## Building
 
-Rust 1.88 or later:
+Rust 1.88 or later, and a C compiler for the TLS library:
 
 ```sh
 cargo build --release
 python scripts/check.py
 ```
 
-`scripts/check.py` needs only the Python standard library. With
+`scripts/check.py` needs only the Python standard library and makes no
+network request of docdif's. With
 python-docx installed it also opens every fixture with it and checks
 `docdif text` against it; on Windows with Word and pywin32 it checks
 the accepted and rejected views, and the list labels, against Word's

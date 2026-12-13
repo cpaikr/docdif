@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Repository checks: Rust format/lint/tests, a CLI smoke run of the built
-executable, and the package structure of every public fixture.
+executable, the agent skill against that executable's help, and the package
+structure of every public fixture.
 
 Usage: python scripts/check.py
 
@@ -21,7 +22,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SAVED = ROOT / "fixtures" / "word"
 PRIVATE = ROOT / "fixtures" / "private"
 SCRIPTS = ROOT / "scripts"
+SKILL = ROOT / "skills" / "docdif"
 DOCUMENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
     "application/vnd.ms-word.document.macroEnabled.main+xml",
@@ -43,6 +47,10 @@ CT = "{http://schemas.openxmlformats.org/package/2006/content-types}"
 RELS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
 errors: list[str] = []
+
+# A comparison would otherwise ask GitHub for the latest release; the CLI's
+# own tests cover that against a local origin. Every run below inherits it.
+os.environ["DOCDIF_NO_UPDATE_CHECK"] = "1"
 
 
 def fail(msg: str) -> None:
@@ -100,6 +108,111 @@ def cli_smoke() -> None:
         print("ok   cli smoke")
 
 
+def help_flags(*command: str) -> set[str]:
+    """The long options a command's help names."""
+    run = subprocess.run([str(EXE), *command, "--help"], capture_output=True, text=True, encoding="utf-8")
+    return set(re.findall(r"^ +(?:-\w, )?(--[a-z][a-z-]*)", run.stdout, re.M)) if run.returncode == 0 else set()
+
+
+def code_spans(text: str) -> list[str]:
+    """Inline code, with its line breaks closed up, and the lines of fenced
+    code."""
+    fences = re.findall(r"^```.*?\n(.*?)^```", text, re.M | re.S)
+    inline = re.findall(r"`([^`]+)`", re.sub(r"^```.*?^```", "", text, flags=re.M | re.S))
+    return [" ".join(span.split()) for span in inline] + [line for f in fences for line in f.splitlines()]
+
+
+def unknown_usage(text: str, commands: dict[str, set[str]]) -> list[str]:
+    """The docdif commands and options in `text`'s code that the CLI's help
+    does not have."""
+    found = []
+    every = set().union(*commands.values()) | {"--version"}
+    for span in code_spans(text):
+        named = re.match(r"docdif(?: +(\S+))?", span)
+        if not named and not span.startswith("--"):
+            continue  # another program's command, or a field
+        command = named and named.group(1)
+        if command and command not in commands and not command.startswith(("-", "<")):
+            found.append(f"docdif {command}")
+        known = commands.get(command or "", every)
+        found += [f"{flag} in `{span}`" for flag in re.findall(r"(?<!\S)--[a-z][a-z-]*", span) if flag not in known]
+    return found
+
+
+def skill() -> None:
+    """The skill's package is whole, and the commands, options, and kinds it
+    names are the built executable's."""
+    if not EXE.is_file():
+        return
+    before = len(errors)
+    root_help = subprocess.run([str(EXE), "--help"], capture_output=True, text=True, encoding="utf-8").stdout
+    listed = re.search(r"^Commands:\n(.*?)\n\n", root_help, re.M | re.S)
+    names = re.findall(r"^  (\w+)", listed.group(1), re.M) if listed else []
+    commands = {name: help_flags(name) for name in names if name != "help"}
+    if not commands or not all(commands.values()):
+        fail("skill: the CLI's commands could not be read from its help")
+        return
+    # A check that finds nothing wrong anywhere would be no check.
+    if len(unknown_usage("`docdif merge A` `docdif text A --kind x` `--nope`", commands)) != 3:
+        fail("skill: the usage check misses an unknown command or option")
+
+    entry = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    front = re.match(r"---\n(.*?)\n---\n", entry, re.S)
+    fields = dict(line.split(": ", 1) for line in front.group(1).splitlines() if ": " in line) if front else {}
+    if set(fields) != {"name", "description"} or fields["name"] != SKILL.name:
+        fail("skill: SKILL.md's front matter is not its name and a description")
+    else:
+        try:
+            # A double-quoted YAML scalar without escapes is a JSON string.
+            description = json.loads(fields["description"])
+        except ValueError:
+            description = ""
+        # The Agent Skills format's limit.
+        if not isinstance(description, str) or not 0 < len(description) <= 1024:
+            fail("skill: the description is not a quoted string of at most 1024 characters")
+
+    pages = {SKILL / "SKILL.md": entry}
+    for page in sorted((SKILL / "references").glob("*.md")):
+        pages[page] = page.read_text(encoding="utf-8")
+        if f"({page.relative_to(SKILL).as_posix()})" not in entry:
+            fail(f"skill: SKILL.md does not link {page.name}")
+    for page, text in pages.items():
+        for link in re.findall(r"\]\(([^)]+)\)", text):
+            if "://" not in link and not (page.parent / link).is_file():
+                fail(f"skill: {page.name} links missing {link}")
+        for problem in unknown_usage(text, commands):
+            fail(f"skill: {page.name} names what the CLI lacks: {problem}")
+    if not (SKILL / "agents" / "openai.yaml").is_file():
+        fail("skill: agents/openai.yaml is missing")
+
+    compare_help = subprocess.run(
+        [str(EXE), "compare", "--help"], capture_output=True, text=True, encoding="utf-8"
+    ).stdout
+    kind_help = compare_help.partition("--kind ")[2].partition("--limit ")[0]
+    kinds = set(re.findall(r"^ +- (\w+):", kind_help, re.M))
+    table = re.findall(r"^\| (`.*?) \|", pages.get(SKILL / "references" / "comparing.md", ""), re.M)
+    if not kinds or {k for row in table for k in re.findall(r"`(\w+)`", row)} != kinds:
+        fail("skill: the kinds in comparing.md are not those of compare --kind")
+
+    try:
+        evals = json.loads((SKILL / "evals" / "evals.json").read_text(encoding="utf-8"))
+        triggers = json.loads((SKILL / "evals" / "trigger-cases.json").read_text(encoding="utf-8"))
+        ids = [case["id"] for case in evals["evals"]]
+        whole = all(case[key] for case in evals["evals"] for key in ("prompt", "hard_because", "expected_output"))
+        yes, no = set(triggers["should_trigger"]), set(triggers["should_not_trigger"])
+        if {evals["skill_name"], triggers["skill_name"]} != {SKILL.name} or not evals["setup"]:
+            fail("skill: the evals do not name the skill and their setup")
+        if not ids or len(set(ids)) != len(ids) or not whole or not yes or not no or yes & no:
+            fail("skill: an eval or trigger case is incomplete or repeated")
+        for case in evals["evals"]:
+            for problem in unknown_usage(case["expected_output"], commands):
+                fail(f"skill: eval {case['id']} names what the CLI lacks: {problem}")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        fail(f"skill: the evals could not be read: {type(e).__name__}: {e}")
+    if len(errors) == before:
+        print(f"ok   skill ({len(commands)} commands, {len(ids)} evals)")
+
+
 def package_problems(path: Path) -> list[str]:
     """Structural problems in one package: every XML part well-formed, every
     part with a content type, the main part a Word document, and every
@@ -146,13 +259,15 @@ def fixtures() -> list[Path]:
     every fixture."""
     out = TARGET / "docdif-check-fixtures"
     shutil.rmtree(out, ignore_errors=True)
-    proc = subprocess.run(
-        ["cargo", "run", "-q", "--locked", "-p", "docdif-fixtures", "--example", "write_fixtures", "--", str(out)],
-        cwd=ROOT,
-    )
-    if proc.returncode != 0:
-        fail("fixtures: writing the synthetic fixtures failed")
-        return sorted(SAVED.glob("*.docx"))
+    # The demo pair is what the skill's evals compare.
+    for example in ("write_fixtures", "write_demo"):
+        proc = subprocess.run(
+            ["cargo", "run", "-q", "--locked", "-p", "docdif-fixtures", "--example", example, "--", str(out)],
+            cwd=ROOT,
+        )
+        if proc.returncode != 0:
+            fail(f"fixtures: {example} failed")
+            return sorted(SAVED.glob("*.docx"))
     synthetic = sorted(p for p in out.iterdir() if p.suffix in {".docx", ".docm"})
     saved = sorted(SAVED.glob("*.docx"))
     if not synthetic:
@@ -385,6 +500,7 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     run_cargo()
     cli_smoke()
+    skill()
     docs = fixtures()
     parity(docs)
     word_parity(docs)

@@ -266,9 +266,25 @@ Reading the result:
         force: bool,
     },
     /// This docdif's version and the process contract it speaks.
-    #[command(after_help = "Examples:
-  docdif version")]
-    Version,
+    ///
+    /// With --check, also how it compares with the latest release.
+    #[command(after_help = "\
+Examples:
+  docdif version
+  docdif version --check
+
+--check adds releaseCheck: how this version compares with the latest
+release on GitHub, from what docdif learned in the last day or by asking
+again (at most once an hour after a failed attempt), how fresh that is, and
+any problem reaching it. A problem is part of the result, not a failure. A
+JSON compare makes the same check and adds advisories to its envelope when
+there is something to say. docdif never updates itself.
+DOCDIF_NO_UPDATE_CHECK=1 turns checks off.")]
+    Version {
+        /// Compare with the latest published release.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 impl Command {
@@ -278,7 +294,7 @@ impl Command {
             Self::Text { .. } => "text",
             Self::Revisions { .. } => "revisions",
             Self::Compare { .. } => "compare",
-            Self::Version => "version",
+            Self::Version { .. } => "version",
         }
     }
 }

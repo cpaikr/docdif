@@ -22,7 +22,10 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let out = Command::new(env!("CARGO_BIN_EXE_docdif")).args(args).output().unwrap();
+    // A comparison would otherwise ask GitHub for the latest release;
+    // tests/release_check.rs covers that against a local origin.
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_docdif")).args(args).env("DOCDIF_NO_UPDATE_CHECK", "1").output().unwrap();
     Run {
         code: out.status.code().unwrap(),
         stdout: String::from_utf8(out.stdout).unwrap(),

@@ -1,0 +1,96 @@
+name: Release
+
+# Publishing is deliberate: a maintainer pushes a `v*` tag whose version
+# matches Cargo.toml. Ordinary work never pushes tags.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.actor == 'sjunepark'
+    # Windows only: docdif is used beside Word. Other platforms build from
+    # source, and CI still checks Linux.
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.88.0
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up Rust 1.88
+        shell: bash
+        run: rustup toolchain install 1.88.0 --profile minimal --target "$TARGET"
+      - name: Tag matches the workspace version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          test "v$version" = "$GITHUB_REF_NAME"
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --target "$TARGET" -p docdif-cli
+      - name: Smoke test
+        shell: bash
+        # The version users will see, and a comparison of a Word-saved
+        # document with itself as it was before its tracked changes.
+        env:
+          DOCDIF_NO_UPDATE_CHECK: '1'
+        run: |
+          exe=./target/$TARGET/release/docdif.exe
+          test "$("$exe" --version)" = "docdif ${GITHUB_REF_NAME#v}"
+          doc=fixtures/word/word-tracked.docx
+          "$exe" compare "$doc" "$doc" --base-revisions reject --format html -o "$RUNNER_TEMP/report.html"
+          grep -q '^<!doctype html>' "$RUNNER_TEMP/report.html"
+      - name: Package
+        shell: bash
+        run: |
+          name=docdif-${GITHUB_REF_NAME}-${TARGET}
+          mkdir "$name"
+          cp "target/$TARGET/release/docdif.exe" README.md LICENSE.md "$name"/
+          7z a "$name.zip" "$name" >/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: x86_64-pc-windows-msvc
+          path: docdif-*.zip
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    # Only this job writes: it creates the release.
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+      - name: Write the release manifest
+        shell: bash
+        # docdif's update check reads this through GitHub's latest-release
+        # link (crates/docdif-cli/src/release_check.rs): the version, its
+        # tag, and one entry per archive, named by its Rust target triple.
+        run: |
+          for archive in docdif-*.zip; do
+            target=${archive#"docdif-$GITHUB_REF_NAME-"}
+            sha256=$(sha256sum "$archive" | cut -d' ' -f1)
+            jq -n --arg target "${target%.zip}" --arg archive "$archive" --arg sha256 "$sha256" \
+              '{$target, $archive, $sha256}'
+          done > targets.jsonl
+          jq -s --arg version "${GITHUB_REF_NAME#v}" --arg tag "$GITHUB_REF_NAME" --arg rev "$GITHUB_SHA" \
+            '{$version, $tag, sourceRevision: $rev, targets: .}' targets.jsonl > release-manifest.json
+          jq . release-manifest.json
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # A draft first, published once every asset is attached, so the
+        # latest release never lacks its manifest or an archive it lists.
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes \
+            docdif-*.zip release-manifest.json
+          gh release edit "$GITHUB_REF_NAME" --draft=false
