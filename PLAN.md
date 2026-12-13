@@ -47,7 +47,14 @@ Status:
   3,000 paragraphs were driven in headless Edge: stepping, folding,
   outline, Korean key events, narrow and print layouts. No report of a
   real document has been looked at (TODO.md).
-- Next action: M5, the agent skill and the release.
+- M5 done on 2026-12-14: the agent skill with evals on an invented pair of
+  contracts, the release workflow, and update checks. The workflow has not
+  run: its scripts were run locally on a dummy archive. A fresh agent
+  passed the first six evals; the seventh (a sent draft with its own
+  tracked changes) came out of that review and has not been tried
+  (TODO.md).
+- Next action: the maintainer pushes the tag `v0.0.1` when ready
+  (AGENTS.md, "Release"). Then the work under "After v1", in its order.
 
 ## Decisions
 
@@ -59,7 +66,7 @@ Status:
 | Relation to xldif and pptdif | Copy `package`, `xml`, `align`, `textdiff`, and `error` from pptdif `4403b1b`, each with a header naming its origin. No path or git dependency | pptdif's rule. This is the third copy: extract a shared crate once docdif's M1 shows what the three really share |
 | Language and layout | Rust workspace: `crates/docdif` (library, no process I/O), `crates/docdif-cli` (clap, process contract), `crates/docdif-fixtures` (test documents) | Same boundaries, lints (clippy pedantic, `unsafe_code = "forbid"`), release profile, and licence (Elastic-2.0) as the siblings |
 | Reader | Own read-only OOXML reader on `zip` + `quick-xml` | A diff needs exact control over tracked changes, numbering, and hostile-input bounds |
-| File types | `.docx` and `.docm` (macros not diffed), read as saved. `.doc`, `.rtf`, and password-protected documents through a copy Word saves as `.docx`, where Word is installed; elsewhere `unsupported_format` | xldif's rule: the converter's format knowledge is not duplicated, and the copy goes through the same reader |
+| File types | `.docx` and `.docm` (macros not diffed), read as saved. `.doc`, `.rtf`, and password-protected documents through a copy Word saves as `.docx`, where Word is installed; elsewhere `unsupported_format` | xldif's rule: the converter's format knowledge is not duplicated, and the copy goes through the same reader. The conversion is not built and belongs to no milestone: every such input is `unsupported_format` (an `.rtf` `invalid_archive`) today (TODO.md) |
 | Word's role | A converter for inputs the reader rejects, and a test oracle (numbering labels, accepted text). Never the reader, never a renderer | JSON results must not depend on Word being installed |
 | Tracked changes | Each file is compared as its accepted text by default: what Word shows on opening (Simple Markup). `--revisions reject` compares the original text instead, per side. A `tracked_changes` warning gives the count per file | Decided 2026-12-07. A file with tracked changes holds two texts; a comparison needs one per side, and the accepted one is what a reader sees |
 | v1 documents | Contracts and legal text, and reports and opinions | Decided 2026-12-07. So v1 covers clause numbering, footnotes, cross-references, tables of figures, headers and footers. Formatting through the style chain and comments come after v1 |
@@ -98,8 +105,9 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 - **`docx::views`:** `inspect`, `text`, and `revisions` results.
 
 The CLI owns argument parsing, the envelope, text listings, exit codes,
-refusing to overwrite files, and the one place docdif starts another
-program (`word.rs` with its script): converting a rejected input.
+refusing to overwrite files, the update check, and, once the conversion is
+built, the one place docdif starts another program (`word.rs` with its
+script): converting a rejected input.
 
 ## Model
 
@@ -238,10 +246,40 @@ program (`word.rs` with its script): converting a rejected input.
 The siblings' contract version 1: one newline-terminated stdout document
 (the envelope `{ok, command, result, warnings, error, metadata}`, or plain
 text for help, `--version`, and `--format text`), stderr empty, exit 0/1/2,
-and the same error codes, with `word_failed` for the converter and
-`format_mismatch` for two inputs of different formats. `metadata` is
-`{tool: "docdif", version, contract}`. Update checks follow pptdif's
-("Update checks" in its PLAN.md), from the first release.
+and the same error codes, with `format_mismatch` for two inputs of
+different formats and, once it is built, `word_failed` for the converter.
+`metadata` is `{tool: "docdif", version, contract}`.
+
+## Update checks
+
+pptdif's design ("Update checks" in its PLAN.md), from the first release.
+`crates/docdif-cli/src/release_check.rs` is ported from its `716fa69`.
+
+- **Network.** What is contacted, sent, and cached, and when:
+  ["Network use"](skills/docdif/references/installation.md#network-use).
+  The request is a GET of
+  `https://github.com/cpaikr/docdif/releases/latest/download/release-manifest.json`.
+  A 404 means no release has a manifest; it is cached for a day and stays
+  quiet, so every release must carry one (the workflow writes it). The
+  latest release must be a plain version, or every check reports a problem
+  (the workflow refuses other tags).
+- **`version --check`** asks whatever the cache and the cooldown say, and
+  falls back on the cache without an answer. pptdif's does not ask then.
+- **Output.** `advisories`, omitted when empty: `update_available`,
+  `update_incomplete_distribution` (a newer release without this platform's
+  archive), `update_check_stale`, `update_check_unavailable`,
+  `update_check_problem`, `version_uncomparable`. Missing or stale evidence
+  stays quiet for 5 seconds after an attempt, which may be another
+  process's still running.
+- **Cache and budget.** `release-check-v1.json`. The attempt is saved
+  first, so a broken cache cannot make every comparison a request. 1.5
+  seconds and 64 KiB at most.
+- **Opt-out and tests.** `DOCDIF_NO_UPDATE_CHECK` (not empty, not `0`)
+  skips cache and network. `DOCDIF_RELEASE_ORIGIN` replaces github.com in
+  debug builds only, and is asked without a proxy.
+- **No `upgrade` command**, unlike pptdif: the advisory names the release
+  page or the `cargo install` command. A build does not know which it came
+  from, so on Windows x64 it names both.
 
 ## HTML report
 

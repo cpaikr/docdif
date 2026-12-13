@@ -19,6 +19,8 @@ serde_json.workspace = true
 docdif.workspace = true
 same-file.workspace = true
 tempfile.workspace = true
+humantime.workspace = true
+ureq.workspace = true
 
 [lints]
 workspace = true

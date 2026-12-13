@@ -15,6 +15,7 @@ only, so the private corpus can be checked without printing names or text.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import word_app  # noqa: E402
 from word_app import WD_DO_NOT_SAVE  # noqa: E402
+
+# No script asks GitHub for a newer docdif.
+os.environ["DOCDIF_NO_UPDATE_CHECK"] = "1"
 
 WD_FORMAT_XML_DOCUMENT = 12
 

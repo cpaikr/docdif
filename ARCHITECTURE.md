@@ -4,7 +4,7 @@
 shipped as a standalone executable. [README.md](README.md) owns commands
 and building; [PLAN.md](PLAN.md) owns the design decisions and milestones.
 This file describes what exists now and the boundaries new code must
-respect. As of M4 docdif reads a Word document's body (paragraphs and
+respect. As of M5 docdif reads a Word document's body (paragraphs and
 tables, tracked changes in either view), footnotes and endnotes, headers
 and footers, text boxes, pictures, fields, and sections, computes the
 label of every numbered paragraph, compares two documents across all of
@@ -14,9 +14,15 @@ them, and writes the comparison as JSON, text, or an HTML report.
 
 ```text
 skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ──► crates/docdif
-  routing, judgment (M5)                        process contract     document rules
+  routing, judgment                             process contract     document rules
 ```
 
+- [`skills/docdif`](skills/docdif/SKILL.md) is the agent skill: which
+  command answers which question and how to judge the result. It holds no
+  document rule of its own; `scripts/check.py` has the CLI parse every
+  command it names, looks up every code and status, and runs what its evals
+  expect on the invented contracts that the `write_demo` example of
+  `docdif-fixtures` writes.
 - [`crates/docdif`](crates/docdif/src/lib.rs) owns every document rule and
   has no process I/O. Format-neutral modules sit at the top; Word-specific
   ones live under [`docx/`](crates/docdif/src/docx/mod.rs):
@@ -115,9 +121,12 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   helpers only pptdif uses, hence its `dead_code` allowance in `lib.rs`.
 - [`crates/docdif-cli`](crates/docdif-cli/src/main.rs) parses arguments
   (clap), runs one command, and writes one stdout document
-  ([envelope.rs](crates/docdif-cli/src/envelope.rs)). It will own the one
-  place docdif starts another program: Word, converting inputs the reader
-  rejects (PLAN.md, "Word's role").
+  ([envelope.rs](crates/docdif-cli/src/envelope.rs)). It holds docdif's
+  only network access, the cached, advisory update check in
+  [release_check.rs](crates/docdif-cli/src/release_check.rs) (PLAN.md,
+  "Update checks"), ported from pptdif at `716fa69`. docdif starts no other
+  program: converting a `.doc` through Word is planned, not built
+  ([TODO.md](TODO.md)).
 - [`crates/docdif-fixtures`](crates/docdif-fixtures/src/lib.rs) assembles
   synthetic documents from hand-written XML parts (body, styles,
   numbering, notes, comments, headers, footers). No shipped crate depends
@@ -142,7 +151,11 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 - **No writes to inputs.** docdif only reads documents and never writes
   one.
 - **No Word in results.** JSON results never depend on Word being
-  installed; Word converts inputs and serves as a test oracle only.
+  installed; it serves as a test oracle only.
+- **No document leaves the machine.** Nothing about a document is in the
+  update check's request or its cache; `tests/release_check.rs` checks
+  both. The whole of docdif's network behaviour is described in one place,
+  ["Network use"](skills/docdif/references/installation.md#network-use).
 - **Bounded reads.** Every archive read is capped (`Limits`), so a hostile
   file fails with `invalid_archive`; the reader caps records too, and the
   label text a document may hold.
@@ -180,7 +193,12 @@ Contract version 1, shared in shape with xldif and pptdif:
 - `error.code` values are stable: `file_not_found`, `invalid_archive`,
   `unsupported_format`, `invalid_xml`, `invalid_argument`,
   `output_exists`, `io_error`, `format_mismatch`, `invalid_invocation`,
-  `internal_error`; `word_failed` arrives with the Word converter.
+  `internal_error`.
+- A success may carry `advisories`, a list of `{code, message, check}`
+  notices about docdif itself (a newer release, or a problem checking for
+  one), apart from `result` and `warnings`. The key is omitted when there
+  are none, and an advisory never changes `ok`, the result, or the exit
+  status. Only a `compare` that prints an envelope has them.
 - `--format text` prints a plain listing instead of the envelope.
 - M2 added fields without a contract change: `compare`'s
   `summary.computed`, the kinds `note`, `header`, `footer`, `picture`,
@@ -197,6 +215,8 @@ Contract version 1, shared in shape with xldif and pptdif:
 - M4 added, also without one: `--format html` for `compare`. Without `-o`
   it is `invalid_argument`, as in the siblings. `--limit` does not apply to
   it, so `listed` then counts every change of the kinds asked for.
+- M5 added, also without one: `advisories`, and `version --check` with
+  `result.releaseCheck`.
 - `compare -o FILE` writes the result alone (indented JSON, the text
   listing, or the report) to the file, and stdout carries the envelope with a summary
   and the output path as given. The output is never an input, even with

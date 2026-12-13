@@ -22,6 +22,7 @@ both sides.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -33,6 +34,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import word_app  # noqa: E402
 from word_app import WD_DO_NOT_SAVE  # noqa: E402
+
+# No script asks GitHub for a newer docdif.
+os.environ["DOCDIF_NO_UPDATE_CHECK"] = "1"
 
 WD_WITHIN_TABLE = 12
 SECTION_BREAK = "\x0c"

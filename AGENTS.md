@@ -4,11 +4,15 @@
 
 - This repository owns the `docdif` CLI, which compares two documents
   (Word `.docx` first; PDF, HWP, and HWPX later) with content-aligned
-  paragraphs, and, from M5, the `docdif` agent skill that drives it.
+  paragraphs, and the `docdif` agent skill that drives it.
 - `crates/docdif` owns every document rule and has no process I/O.
   `crates/docdif-cli` adapts it to the process contract.
   `crates/docdif-fixtures` writes synthetic test documents and is used only
   by tests.
+- `skills/docdif/` is the published skill: `SKILL.md`, its `references/`,
+  `agents/openai.yaml`, and `evals/`. It describes what the CLI does now,
+  so a change to a command, option, kind, warning, or error it names
+  changes the skill too.
 - Format-neutral modules sit at the top of `crates/docdif/src`;
   Word-specific code goes under `docx/`.
 
@@ -45,11 +49,26 @@
   the code.
 - A behavior change needs a test: CLI behavior in
   `crates/docdif-cli/tests/cli.rs`, library behavior next to the code.
+- No test or script makes a real network request: each run of the CLI sets
+  `DOCDIF_NO_UPDATE_CHECK` or a local `DOCDIF_RELEASE_ORIGIN`. Nothing about
+  a compared document goes into a request or the update cache.
+
+## Release
+
+- `.github/workflows/release.yml` builds and publishes the Windows x64
+  archive when `sjunepark` (the maintainer) pushes a tag
+  `v<major>.<minor>.<patch>`, for a commit on `main`, matching the workspace
+  version in `Cargo.toml`, the version authority. Never push a
+  tag, create a release, or run that workflow as part of ordinary work.
+- To release: set the version in `Cargo.toml` (v0.0.1 is already set), run
+  `cargo update --workspace` so `Cargo.lock` carries it, commit both to
+  `main`, then push the `v*` tag for that commit.
 
 ## Validation
 
 - `python scripts/check.py` runs `cargo fmt`, `clippy` (pedantic, warnings
-  denied), `test`, a CLI smoke run, and a package-structure check of the
-  synthetic and Word-saved fixtures (also opened with python-docx when it
-  is installed).
-- Run it after any change to code or fixtures.
+  denied), `test`, a CLI smoke run, a check of the skill against the CLI's
+  help, the release archive's licence notices, and a package-structure
+  check of the synthetic and Word-saved fixtures (also opened with
+  python-docx when it is installed).
+- Run it after any change to code, the skill, or fixtures.

@@ -18,6 +18,7 @@ checked without printing names or text.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,9 @@ from pathlib import Path
 import docx
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+
+# No script asks GitHub for a newer docdif.
+os.environ["DOCDIF_NO_UPDATE_CHECK"] = "1"
 
 
 def cell_text(cell) -> str:

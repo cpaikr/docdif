@@ -1,0 +1,28 @@
+{
+  "skill_name": "docdif",
+  "policy": "implicit",
+  "rationale": "Comparing versions of contracts and reports is frequent and its words (two drafts, versions, what changed, docx, tracked changes) are distinctive; near misses guard against drafting, editing, converting, summarizing one document, and other formats. A .doc or .rtf pair triggers because the skill says what to do with one: ask for .docx copies.",
+  "should_trigger": [
+    "계약서 v1.docx 랑 상대방이 보낸 v2.docx 뭐가 달라졌는지 봐 줘",
+    "Compare the counterparty's revised agreement.docx with the draft we sent.",
+    "의견서 초안이랑 최종본 워드 파일 차이를 보고서로 만들어 줘",
+    "Which clauses changed between NDA_v3.docx and NDA_v4.docx?",
+    "이 워드 파일에 변경 내용 추적으로 남아 있는 수정사항 목록 뽑아 줘",
+    "Did they change the liability cap in the new version of the Word contract?",
+    "Show me the two versions of report.docx side by side",
+    "계약서_초안.doc 하고 계약서_수정.rtf 두 개 비교해 줘"
+  ],
+  "should_not_trigger": [
+    "용역계약서 초안 작성해 줘",
+    "Accept all tracked changes in contract.docx and save it",
+    "Add a confidentiality clause to agreement.docx as a tracked change",
+    "Convert this .docx to PDF",
+    "두 PDF 계약서 차이 비교해 줘",
+    "한글 파일(.hwp) 두 개 비교해 줘",
+    "Compare these two Excel workbooks",
+    "Compare the two versions of this deck.pptx",
+    "Summarize this contract.docx",
+    "What changed between these two Google Docs?",
+    "List the comments in this Word file"
+  ]
+}

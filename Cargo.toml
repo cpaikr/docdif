@@ -11,12 +11,14 @@ license = "Elastic-2.0"
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
+humantime = "2.3"
 quick-xml = "0.42"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 same-file = "1.0"
 tempfile = "3.27"
 thiserror = "2.0"
+ureq = { version = "3.1", default-features = false, features = ["rustls", "platform-verifier"] }
 docdif = { path = "crates/docdif" }
 docdif-fixtures = { path = "crates/docdif-fixtures" }
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
