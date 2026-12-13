@@ -19,16 +19,15 @@
 
 use std::borrow::Cow;
 use std::cell::Cell as Counter;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use super::diff::{Change, Comparison, Kind, Line, Place, Status};
+use super::diff::{Change, Comparison, Kind, Line, Pairing, Place, Status, is_numbered};
 use super::model::{
     Block, Cell, Document, HeaderType, Image, Look, NoteKind, Numbering, Paragraph, Section, Start, Table, View,
     all_paragraphs, cell_paragraphs, is_private,
 };
-use crate::sha256::sha256;
 
 /// What the report shows besides the comparison.
 #[derive(Debug, Clone, Copy, Default)]
@@ -79,9 +78,15 @@ const HEAD_ROWS: usize = 3;
 const TABLE_TAGS: usize = 3;
 /// As `diff` lays a table out.
 const MAX_SPAN: usize = 63;
+/// The most rows HTML lets a cell span.
+const MAX_ROWSPAN: usize = 65_000;
 
 const STYLE: &str = include_str!("html/report.css");
 const SCRIPT: &str = include_str!("html/report.js");
+/// Their SHA-256 in base64, by which the page's policy allows them and
+/// nothing else. A test checks them, and prints the new ones after an edit.
+const STYLE_HASH: &str = "a0N0cGqR7dFE6ljA+3JUZHf+dBJcCNxpgNzn6dxz/wE=";
+const SCRIPT_HASH: &str = "PgmoMVBhCdKOgzXEmdjxLq/7EdmKefvRNjTt/bp9wzg=";
 
 // ---------------------------------------------------------------------------
 // Text
@@ -116,7 +121,7 @@ fn short(text: &str, max: usize) -> String {
     }
 }
 
-/// Standard base64, for `data:` URIs and the policy's hashes.
+/// Standard base64, for `data:` URIs.
 fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -261,6 +266,9 @@ impl Part {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Spot {
     part: Part,
+    /// The number of the unit a place outside the body is drawn in: a header
+    /// may stand opposite two others, each a unit with changes of its own.
+    unit: Option<usize>,
     row: Option<usize>,
     column: Option<usize>,
     textbox: Option<usize>,
@@ -269,7 +277,7 @@ struct Spot {
 
 impl Spot {
     const fn of(part: Part) -> Self {
-        Spot { part, row: None, column: None, textbox: None, picture: None }
+        Spot { part, unit: None, row: None, column: None, textbox: None, picture: None }
     }
 
     /// A change's place. Ids name the part first (`body`, `note`, `header`,
@@ -362,6 +370,7 @@ fn label(c: &Change) -> (String, String) {
         (None, None) => String::new(),
     };
     let what = match (c.kind, cell) {
+        (Kind::Text, _) if only_fields(c) => "필드".to_owned(),
         (Kind::Text, _) => "문구".to_owned(),
         (Kind::Numbering, _) => "번호".to_owned(),
         (Kind::Section, _) => "쪽 설정".to_owned(),
@@ -378,6 +387,15 @@ fn label(c: &Change) -> (String, String) {
     (what, at)
 }
 
+/// A change of text that reads the same on both sides: a computed field
+/// was changed to another, or to typed text.
+fn only_fields(c: &Change) -> bool {
+    let worded = !matches!(c.kind, Kind::Numbering | Kind::Picture | Kind::Section);
+    worded
+        && c.status == Status::Changed
+        && c.base.as_ref().zip(c.other.as_ref()).is_some_and(|(a, b)| a.text == b.text)
+}
+
 // ---------------------------------------------------------------------------
 // The page
 
@@ -388,16 +406,26 @@ struct Side<'a> {
     found: HashMap<Spot, Vec<usize>>,
     /// The changes anywhere in a body block.
     by_block: HashMap<Part, Vec<usize>>,
+    /// The changes of table cells and of columns, by the table, row, and
+    /// column, and by the table and column. A change may be at a place where
+    /// no cell starts, inside a wide or merged one.
+    cells: BTreeMap<(usize, usize, usize), Vec<usize>>,
+    columns: BTreeMap<(usize, usize), Vec<usize>>,
+    /// What the changes left out of the list are in, and the places of those
+    /// of numbering.
+    omitted_in: HashSet<(Part, Option<usize>)>,
+    omitted_numbers: HashSet<Spot>,
     /// What each body block is, by position.
     parts: Vec<Part>,
-    /// Table rows with a change in or on them, as `(table, row)`.
+    /// Table rows with a change in or on them, listed or not, as
+    /// `(table, row)`.
     rows: HashSet<(usize, usize)>,
     /// Each note's 1-based number by its kind and id.
     notes: HashMap<(NoteKind, &'a str), usize>,
 }
 
 impl<'a> Side<'a> {
-    fn new(doc: &'a Document, changes: &[Change], side: usize) -> Self {
+    fn new(doc: &'a Document, changes: &[Change], omitted: &[Change], units: &Units<'_>, side: usize) -> Self {
         let (mut paragraphs, mut tables) = (0, 0);
         let parts = doc.body.iter().map(|b| match b {
             Block::Paragraph(_) => {
@@ -416,16 +444,42 @@ impl<'a> Side<'a> {
                 notes.entry((kind, note.id.as_str())).or_insert(k + 1);
             }
         }
-        let mut out = Side { doc, found: HashMap::new(), by_block: HashMap::new(), parts, rows: HashSet::new(), notes };
-        for (n, c) in changes.iter().enumerate() {
+        let mut out = Side {
+            doc,
+            found: HashMap::new(),
+            by_block: HashMap::new(),
+            cells: BTreeMap::new(),
+            columns: BTreeMap::new(),
+            omitted_in: HashSet::new(),
+            omitted_numbers: HashSet::new(),
+            parts,
+            rows: HashSet::new(),
+            notes,
+        };
+        for (n, c) in changes.iter().chain(omitted).enumerate() {
             let place = if side == BASE { &c.base } else { &c.other };
             let Some(spot) = place.as_ref().and_then(|p| Spot::at(&c.id, p)) else { continue };
+            let spot = Spot { unit: units.of(&c.id), ..spot };
+            if let (Part::Table(t), Some(r)) = (spot.part, spot.row) {
+                out.rows.insert((t, r));
+            }
+            if n >= changes.len() {
+                out.omitted_in.insert((spot.part, spot.unit));
+                if c.kind == Kind::Numbering {
+                    out.omitted_numbers.insert(spot);
+                }
+                continue;
+            }
             out.found.entry(spot).or_default().push(n);
             if spot.part.in_body() {
                 out.by_block.entry(spot.part).or_default().push(n);
             }
-            if let (Part::Table(t), Some(r)) = (spot.part, spot.row) {
-                out.rows.insert((t, r));
+            if let (Part::Table(t), None, None) = (spot.part, spot.textbox, spot.picture) {
+                match (spot.row, spot.column) {
+                    (Some(r), Some(k)) => out.cells.entry((t, r, k)).or_default().push(n),
+                    (None, Some(k)) => out.columns.entry((t, k)).or_default().push(n),
+                    _ => {}
+                }
             }
         }
         out
@@ -433,6 +487,17 @@ impl<'a> Side<'a> {
 
     fn at(&self, spot: Spot) -> &[usize] {
         self.found.get(&spot).map_or(&[], Vec::as_slice)
+    }
+
+    /// The changes of a table's columns `at` (0-based).
+    fn on_columns(&self, table: usize, at: &Range<usize>) -> impl Iterator<Item = usize> {
+        self.columns.range((table, at.start + 1)..(table, at.end + 1)).flat_map(|(_, list)| list).copied()
+    }
+
+    /// The changes of the cells of a table's row `r` at columns `at`
+    /// (0-based).
+    fn on_cells(&self, table: usize, r: usize, at: &Range<usize>) -> impl Iterator<Item = usize> {
+        self.cells.range((table, r + 1, at.start + 1)..(table, r + 1, at.end + 1)).flat_map(|(_, list)| list).copied()
     }
 }
 
@@ -449,6 +514,14 @@ struct Flow<'a> {
     /// All of the text is marked: it changed and shares too little with the
     /// other side's to mark words.
     whole: bool,
+    /// Computed results are marked: the texts are the same, and only fields
+    /// changed.
+    fields: bool,
+    /// The paragraphs whose numbering changed, as [`Pairing::numbered`] has
+    /// them.
+    renumbered: &'a [usize],
+    /// The numbered paragraphs passed.
+    numbered: usize,
     /// How far into the text, in UTF-16 units.
     at: u32,
     pictures: usize,
@@ -467,6 +540,7 @@ impl Flow<'_> {
             if self.counts(p) {
                 self.at += units(&p.text) + 1;
             }
+            self.numbered += usize::from(is_numbered(p));
             self.pictures += p.pictures.len();
             self.boxes += p.text_boxes.len();
         }
@@ -479,7 +553,7 @@ enum Drawn {
     Row(usize),
     /// The other side has a row here.
     Gap,
-    /// Unchanged rows left out of a long table.
+    /// Rows left out of a long table.
     Left(Range<usize>),
 }
 
@@ -502,7 +576,7 @@ enum Row {
 
 struct Page<'a> {
     changes: &'a [Change],
-    tables: &'a HashMap<(usize, usize), Vec<Line>>,
+    pairing: &'a Pairing,
     sides: [Side<'a>; 2],
     /// The page's unit, by its place, for links to notes.
     unit_at: HashMap<(usize, Part), usize>,
@@ -516,11 +590,17 @@ struct Page<'a> {
 impl<'a> Page<'a> {
     /// The class and numbers of an element the changes `list` sit on.
     fn target(&self, class: &str, list: &[usize]) -> String {
+        self.target_as(class, list, true)
+    }
+
+    /// [`Self::target`], which shows what was added, removed, or moved as
+    /// such only if it is the `whole` element.
+    fn target_as(&self, class: &str, list: &[usize], whole: bool) -> String {
         if list.is_empty() {
             return format!(r#" class="{class}""#);
         }
         // A block added, removed, or moved says so over a change in it.
-        let status = list.iter().map(|&n| self.changes[n].status).find(|s| *s != Status::Changed);
+        let status = list.iter().map(|&n| self.changes[n].status).find(|s| whole && *s != Status::Changed);
         let numbers: Vec<String> = list.iter().map(usize::to_string).collect();
         format!(
             r#" class="{class} d {}" data-c="{}""#,
@@ -531,17 +611,22 @@ impl<'a> Page<'a> {
 
     /// Drawing at `spot` from the start, with the words its change marks.
     fn flow(&self, side: usize, spot: Spot, unit: bool) -> Flow<'a> {
-        let worded = |c: &&Change| {
+        let here = || self.sides[side].at(spot).iter().map(|&n| &self.changes[n]);
+        let change = here().find(|c| {
             c.status == Status::Changed && !matches!(c.kind, Kind::Numbering | Kind::Picture | Kind::Section)
-        };
-        let change = self.sides[side].at(spot).iter().map(|&n| &self.changes[n]).find(worded);
-        let marks = change.and_then(|c| c.marks.as_ref());
+        });
+        let fields = change.is_some_and(only_fields);
+        let marks = change.filter(|_| !fields).and_then(|c| c.marks.as_ref());
+        let renumbered = here().find(|c| c.kind == Kind::Numbering).and_then(|c| self.pairing.numbered.get(&c.id));
         Flow {
             side,
             spot,
             unit,
             marks: marks.map_or(&[], |m| if side == BASE { &m.base } else { &m.other }),
-            whole: change.is_some() && marks.is_none(),
+            whole: change.is_some() && marks.is_none() && !fields,
+            fields,
+            renumbered: renumbered.map_or(&[], |at| &at[side]),
+            numbered: 0,
             at: 0,
             pictures: 0,
             boxes: 0,
@@ -569,9 +654,11 @@ impl<'a> Page<'a> {
             .outline
             .map_or_else(String::new, |level| format!(r#" role="heading" aria-level="{}""#, (level + 2).min(9)));
         let _ = write!(out, r#"<div class="{class}"{heading}>"#);
+        let edited = is_numbered(p) && flow.renumbered.binary_search(&flow.numbered).is_ok();
+        flow.numbered += usize::from(is_numbered(p));
         if !p.label().is_empty() {
-            let edited = self.numbers(flow).next().is_some();
-            let automatic = !edited && twin.is_some_and(|t| t.label() != p.label());
+            let left_out = self.sides[flow.side].omitted_numbers.contains(&flow.spot);
+            let automatic = !edited && !left_out && twin.is_some_and(|t| t.label() != p.label());
             let _ = write!(
                 out,
                 r#"<span class="no{}"{}>{}</span>"#,
@@ -596,7 +683,11 @@ impl<'a> Page<'a> {
         } else {
             flow.marks
         };
-        push_text(out, p, marks, flow.at, tag);
+        if flow.fields {
+            push_text(out, p, &computed_units(p), 0, tag);
+        } else {
+            push_text(out, p, marks, flow.at, tag);
+        }
         if flow.counts(p) {
             flow.at += units(&p.text) + 1;
         }
@@ -631,7 +722,7 @@ impl<'a> Page<'a> {
             );
             let mut inner = self.flow(flow.side, spot, true);
             self.blocks(out, &text_box.blocks, &mut inner);
-            self.numbering(out, &inner, &all_paragraphs(&text_box.blocks));
+            self.details(out, &inner, &all_paragraphs(&text_box.blocks));
             out.push_str("</div>");
         }
     }
@@ -641,30 +732,58 @@ impl<'a> Page<'a> {
             match block {
                 Block::Paragraph(p) => self.paragraph(out, p, flow, None),
                 Block::Table(t) => {
-                    let mut rows: Vec<Drawn> = (0..t.rows.len().min(self.caps.lone_rows)).map(Drawn::Row).collect();
-                    if rows.len() < t.rows.len() {
-                        rows.push(Drawn::Left(rows.len()..t.rows.len()));
-                    }
+                    let rows = self.nested_rows(t, flow);
                     self.table(out, t, &rows, None, flow);
                 }
             }
         }
     }
 
-    /// The numbering changes where `flow` is drawing.
-    fn numbers(&self, flow: &Flow<'_>) -> impl Iterator<Item = &Change> {
-        let here = self.sides[flow.side].at(Spot { picture: None, ..flow.spot });
-        here.iter().map(|&n| &self.changes[n]).filter(|c| c.kind == Kind::Numbering)
+    /// The rows drawn of a table inside a cell or unit: up to the cap, and
+    /// those holding a marked word or a changed picture or text box.
+    fn nested_rows(&self, t: &Table, flow: &Flow<'a>) -> Vec<Drawn> {
+        let most = self.caps.lone_rows;
+        if t.rows.len() <= most {
+            return (0..t.rows.len()).map(Drawn::Row).collect();
+        }
+        let found = &self.sides[flow.side].found;
+        let mut ahead = Flow { ..*flow };
+        let mut out = Vec::new();
+        for (r, row) in t.rows.iter().enumerate() {
+            let (at, pictures, boxes) = (ahead.at, ahead.pictures, ahead.boxes);
+            row.cells.iter().for_each(|c| ahead.skip(c));
+            let marked = flow.marks.get(flow.marks.partition_point(|m| m.1 <= at));
+            let keep = r < most
+                || marked.is_some_and(|m| m.0 < ahead.at)
+                || (pictures..ahead.pictures).any(|k| found.contains_key(&Spot { picture: Some(k + 1), ..flow.spot }))
+                || (!flow.unit
+                    && (boxes..ahead.boxes).any(|k| found.contains_key(&Spot { textbox: Some(k + 1), ..flow.spot })));
+            match out.last_mut() {
+                _ if keep => out.push(Drawn::Row(r)),
+                Some(Drawn::Left(left)) => left.end = r + 1,
+                _ => out.push(Drawn::Left(r..r + 1)),
+            }
+        }
+        out
     }
 
-    /// How the paragraphs are numbered, where that changed.
-    fn numbering(&self, out: &mut String, flow: &Flow<'_>, paragraphs: &[&Paragraph]) {
-        if self.numbers(flow).next().is_none() {
+    /// What changed and its text does not show: the fields, and how the
+    /// paragraphs are numbered.
+    fn details(&self, out: &mut String, flow: &Flow<'_>, paragraphs: &[&Paragraph]) {
+        if flow.fields {
+            let fields = paragraphs.iter().flat_map(|p| &p.fields).filter(|f| f.computed);
+            let codes: Vec<&str> = fields.map(|f| f.instruction.trim()).collect();
+            let codes = if codes.is_empty() { "필드 없음".to_owned() } else { short(&codes.join(", "), 300) };
+            let _ = write!(out, r#"<div class="nf"><small>필드 지정 변경</small><span>{}</span></div>"#, esc(&codes));
+        }
+        let here = self.sides[flow.side].at(flow.spot);
+        if !here.iter().any(|&n| self.changes[n].kind == Kind::Numbering) {
             return;
         }
         out.push_str(r#"<div class="nf"><small>번호 형식</small>"#);
         let mut none = true;
-        for n in paragraphs.iter().filter_map(|p| p.numbering.as_deref()) {
+        let numbered = paragraphs.iter().filter(|p| is_numbered(p)).filter_map(|p| p.numbering.as_deref());
+        for (_, n) in numbered.enumerate().filter(|(k, _)| flow.renumbered.binary_search(k).is_ok()) {
             none = false;
             let _ = write!(out, "<span>{}</span>", esc(&describe_numbering(n)));
         }
@@ -713,65 +832,67 @@ impl<'a> Page<'a> {
     }
 
     /// A table's `rows` as a grid. `top` is the table's number when its
-    /// cells are compared one by one; otherwise its text is part of what
-    /// `flow` draws.
-    fn table(&self, out: &mut String, t: &Table, rows: &[Drawn], top: Option<usize>, flow: &mut Flow<'a>) {
+    /// cells are compared one by one, and whether the rows left out have the
+    /// same opposite them; otherwise its text is part of what `flow` draws.
+    fn table(&self, out: &mut String, t: &Table, rows: &[Drawn], top: Option<(usize, bool)>, flow: &mut Flow<'a>) {
+        let (top, same_rows) = (top.map(|t| t.0), top.is_some_and(|t| t.1));
         let side = flow.side;
-        // Each row's cells with the grid column they start in.
-        let grid: Vec<Vec<(usize, &Cell)>> = t
-            .rows
-            .iter()
-            .map(|r| {
-                let mut column = (r.before as usize).min(MAX_SPAN);
-                let place = |c| {
-                    let at = column;
-                    column += span(c);
-                    (at, c)
-                };
-                r.cells.iter().map(place).collect()
-            })
-            .collect();
+        let grid = starts(t);
         let width = grid.iter().filter_map(|r| r.last()).map(|(at, c)| at + span(c)).max().unwrap_or(0);
-        let merged = |r: usize, column: usize| grid[r].iter().any(|(at, c)| *at == column && c.merged_up);
-        // The line each column is free again from: a cell merged with those
-        // below it covers it until then.
-        let mut covered = vec![0; width];
+        // Whether a cell continues the one above it at `column`: Word joins
+        // cells with the same edges.
+        let merged = |r: usize, column: usize, columns: usize| {
+            let at = grid[r].binary_search_by_key(&column, |(at, _)| *at);
+            at.is_ok_and(|k| grid[r][k].1.merged_up && span(grid[r][k].1) == columns)
+        };
+        // The next line that is not a gap, from each line on.
+        let mut solid = vec![rows.len(); rows.len() + 1];
+        for k in (0..rows.len()).rev() {
+            solid[k] = if rows[k] == Drawn::Gap { solid[k + 1] } else { k };
+        }
+        // The cells reaching down past the line before, by their first
+        // column: how many columns they cover, and the line they end at.
+        let mut above: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         let mut labelled = HashSet::new();
         out.push_str(r#"<div class="tw"><table>"#);
-        for (line, drawn) in rows.iter().enumerate() {
-            let r = match drawn {
+        let mut line = 0;
+        while line < rows.len() {
+            above.retain(|_, (_, end)| *end > line);
+            let r = match &rows[line] {
                 Drawn::Row(r) => *r,
-                Drawn::Gap | Drawn::Left(_) => {
-                    let (class, mut text) = match drawn {
-                        Drawn::Left(rows) => {
-                            self.trimmed.set(true);
-                            ("left", format!("같은 행 {}개 생략", rows.len()))
-                        }
-                        _ => ("gap", r#"<span class="sr">이 문서에 없는 행</span>"#.to_owned()),
-                    };
-                    let _ = write!(out, r#"<tr class="{class}">"#);
-                    let mut column = 0;
-                    while column < width {
-                        let run = covered[column..].iter().take_while(|until| **until <= line).count();
-                        if run > 0 {
-                            let _ = write!(out, r#"<td colspan="{run}">{}</td>"#, std::mem::take(&mut text));
-                        }
-                        column += run.max(1);
+                Drawn::Gap => {
+                    // One cell over a run of gaps: no cell ends inside it.
+                    let end = solid[line].min(line + MAX_ROWSPAN);
+                    let text = r#"<span class="sr">이 문서에 없는 행</span>"#;
+                    free_cells(out, "gap", &above, width, end - line, text);
+                    for _ in line + 1..end {
+                        out.push_str(r#"<tr class="gap"></tr>"#);
                     }
-                    out.push_str("</tr>");
+                    line = end;
+                    continue;
+                }
+                Drawn::Left(left) => {
+                    self.trimmed.set(true);
+                    let what = if same_rows { "같은" } else { "나머지" };
+                    free_cells(out, "left", &above, width, 1, &format!("{what} 행 {}개 생략", left.len()));
+                    if top.is_none() {
+                        t.rows[left.clone()].iter().flat_map(|r| &r.cells).for_each(|c| flow.skip(c));
+                    }
+                    line += 1;
                     continue;
                 }
             };
-            let spot = |row, column| top.map(|n| Spot { row, column, ..Spot::of(Part::Table(n)) });
-            let at = |spot: Option<Spot>| spot.map_or(&[][..], |s| self.sides[side].at(s));
-            let on_row = at(spot(Some(r + 1), None));
+            let this = &self.sides[side];
+            let on_row = top.map_or(&[][..], |n| this.at(Spot { row: Some(r + 1), ..Spot::of(Part::Table(n)) }));
             let _ = write!(out, "<tr{}>", self.target("", on_row));
-            if let Some((first, _)) = grid[r].first().filter(|(first, _)| *first > 0 && covered[0] <= line) {
-                let _ = write!(out, r#"<td class="void" colspan="{first}"></td>"#);
+            if let Some((first, _)) = grid[r].first().filter(|(first, _)| *first > 0) {
+                let list: Vec<usize> = top.map_or_else(Vec::new, |n| this.on_columns(n, &(0..*first)).collect());
+                let _ = write!(out, r#"<td{} colspan="{first}"></td>"#, self.target("void", &list));
             }
             let mut first = true;
             for &(column, cell) in &grid[r] {
-                if cell.merged_up && covered[column] > line {
+                let columns = span(cell);
+                if cell.merged_up && above.get(&column).is_some_and(|(covered, _)| *covered == columns) {
                     if top.is_none() {
                         flow.skip(cell);
                     }
@@ -780,31 +901,44 @@ impl<'a> Page<'a> {
                 // Down to the last line of a cell merged with this one,
                 // over any lines drawn between.
                 let (mut end, mut next) = (line + 1, r + 1);
-                for (k, below) in rows.iter().enumerate().skip(line + 1) {
-                    match below {
-                        Drawn::Gap => {}
-                        Drawn::Row(x) if *x == next && merged(next, column) => (end, next) = (k + 1, next + 1),
-                        Drawn::Left(left) if left.clone().all(|x| merged(x, column)) => (end, next) = (k + 1, left.end),
+                loop {
+                    let k = solid[end];
+                    match rows.get(k) {
+                        Some(Drawn::Row(x)) if *x == next && merged(next, column, columns) => next += 1,
+                        Some(Drawn::Left(left))
+                            if left.start == next && left.clone().all(|x| merged(x, column, columns)) =>
+                        {
+                            next = left.end;
+                        }
                         _ => break,
                     }
+                    end = k + 1;
                 }
-                let columns = span(cell);
-                covered[column..column + columns].fill(end);
-                let here = spot(Some(r + 1), Some(column + 1));
-                let on_column = at(spot(None, Some(column + 1)));
-                let mut list: Vec<usize> = at(here).iter().chain(on_column).copied().collect();
+                if end > line + 1 {
+                    above.insert(column, (columns, end));
+                }
+                // What changed in the cell, wherever in it the comparison
+                // places it. Only a column starting here colours it.
+                let covers = column..column + columns;
+                let (mut list, mut on_columns, mut starts) = (Vec::new(), Vec::new(), false);
+                if let Some(n) = top {
+                    starts = this.on_columns(n, &(column..column + 1)).next().is_some();
+                    on_columns.extend(this.on_columns(n, &covers));
+                    list.extend((r..next).flat_map(|x| this.on_cells(n, x, &covers)));
+                }
+                list.extend(&on_columns);
                 list.sort_unstable();
-                let mut attributes = self.target("", &list);
-                for (name, n) in [("colspan", columns), ("rowspan", (end - line).min(65_000))] {
+                list.dedup();
+                let mut attributes = self.target_as("", &list, starts);
+                for (name, n) in [("colspan", columns), ("rowspan", (end - line).min(MAX_ROWSPAN))] {
                     if n > 1 {
                         let _ = write!(attributes, r#" {name}="{n}""#);
                     }
                 }
                 let _ = write!(out, "<td{attributes}>");
-                for (what, changes) in [
-                    ("행", if std::mem::take(&mut first) { on_row } else { &[] }),
-                    ("열", if labelled.insert(column) { on_column } else { &[] }),
-                ] {
+                on_columns.retain(|n| labelled.insert(*n));
+                let on_row = if std::mem::take(&mut first) { on_row } else { &[] };
+                for (what, changes) in [("행", on_row), ("열", on_columns.as_slice())] {
                     for &n in changes {
                         let status = self.changes[n].status;
                         let _ = write!(
@@ -819,16 +953,18 @@ impl<'a> Page<'a> {
                     // Its first row was left out.
                     out.push_str(r#"<small class="chip">위 셀에서 이어짐</small>"#);
                 }
-                if let Some(here) = here {
-                    let mut inner = self.flow(side, here, false);
+                if let Some(n) = top {
+                    let own = Spot { row: Some(r + 1), column: Some(column + 1), ..Spot::of(Part::Table(n)) };
+                    let mut inner = self.flow(side, own, false);
                     self.blocks(out, &cell.blocks, &mut inner);
-                    self.numbering(out, &inner, &cell_paragraphs(&cell.blocks));
+                    self.details(out, &inner, &cell_paragraphs(&cell.blocks));
                 } else {
                     self.blocks(out, &cell.blocks, flow);
                 }
                 out.push_str("</td>");
             }
             out.push_str("</tr>");
+            line += 1;
         }
         out.push_str("</table></div>");
     }
@@ -838,7 +974,7 @@ impl<'a> Page<'a> {
     /// long table keeps its first rows and those with or near a change; what
     /// is left out is left out of both sides alike.
     fn table_lines(&self, side: usize, tables: [Option<usize>; 2], rows: usize) -> Vec<Drawn> {
-        let paired = tables[BASE].zip(tables[OTHER]).and_then(|pair| self.tables.get(&pair));
+        let paired = tables[BASE].zip(tables[OTHER]).and_then(|pair| self.pairing.tables.get(&pair));
         let alone = |r| {
             let (base, other) = if side == BASE { (Some(r), None) } else { (None, Some(r)) };
             Line { base, other, status: Status::Same, twin: None }
@@ -856,6 +992,7 @@ impl<'a> Page<'a> {
         let keep = if lines.len() > most {
             let mut keep = near(&lines.iter().map(changed).collect::<Vec<_>>());
             keep[..head].fill(true);
+            self.keep_columns(&mut keep, &lines, tables);
             keep
         } else {
             vec![true; lines.len()]
@@ -871,6 +1008,37 @@ impl<'a> Page<'a> {
             }
         }
         out
+    }
+
+    /// Keeps a row showing each changed column of a long table: the rows
+    /// kept may all be too short to reach it.
+    fn keep_columns(&self, keep: &mut [bool], lines: &[Line], tables: [Option<usize>; 2]) {
+        for side in [BASE, OTHER] {
+            let this = &self.sides[side];
+            let Some(number) = tables[side] else { continue };
+            let mut missing: BTreeSet<usize> =
+                this.columns.range((number, 0)..(number + 1, 0)).map(|((_, column), _)| column - 1).collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let at = this.parts.iter().position(|p| *p == Part::Table(number));
+            let Some(Block::Table(t)) = at.map(|at| &this.doc.body[at]) else { continue };
+            let grid = starts(t);
+            for kept in [true, false] {
+                for (k, line) in lines.iter().enumerate() {
+                    let row = if side == BASE { line.base } else { line.other };
+                    let Some(row) = row.filter(|_| keep[k] == kept) else { continue };
+                    let void = grid[row].first().map_or(0, |(at, _)| *at);
+                    let cells = grid[row].iter().map(|(at, c)| (*at, at + span(c)));
+                    for (from, to) in std::iter::once((0, void)).chain(cells) {
+                        while let Some(column) = missing.range(from..to).next().copied() {
+                            missing.remove(&column);
+                            keep[k] = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A body block on one side. `tables` are the numbers of the two tables
@@ -891,12 +1059,12 @@ impl<'a> Page<'a> {
             Block::Paragraph(p) => {
                 let twin = twin.and_then(|b| if let Block::Paragraph(p) = b { Some(p) } else { None });
                 self.paragraph(out, p, &mut flow, twin);
-                self.numbering(out, &flow, &[p]);
+                self.details(out, &flow, &[p]);
             }
             Block::Table(t) => {
-                let number = tables[side];
                 let lines = self.table_lines(side, tables, t.rows.len());
-                self.table(out, t, &lines, number, &mut flow);
+                let paired = tables[BASE].is_some() && tables[OTHER].is_some();
+                self.table(out, t, &lines, tables[side].map(|n| (n, paired)), &mut flow);
             }
         }
         out.push_str("</div>");
@@ -908,7 +1076,8 @@ impl<'a> Page<'a> {
 
     /// The gutter between the columns: a button for each change, or one for
     /// all of a table's.
-    fn tags(&self, out: &mut String, list: &[usize], table: bool) {
+    /// `omitted` says that others were left out of the list.
+    fn tags(&self, out: &mut String, list: &[usize], table: bool, omitted: bool) {
         out.push_str(r#"<div class="mid">"#);
         let button = |out: &mut String, class: &str, list: &[usize], text: &str, title: &str| {
             let numbers: Vec<String> = list.iter().map(usize::to_string).collect();
@@ -928,6 +1097,11 @@ impl<'a> Page<'a> {
                 let class = if c.kind == Kind::Numbering { "num" } else { status_class(c.status) };
                 button(out, class, &[n], &what, format!("{}번째 차이 {at}", n + 1).trim_end());
             }
+        }
+        if omitted {
+            out.push_str(
+                r#"<small class="cut" title="고르지 않은 종류의 차이가 여기에 더 있습니다">표시 제외</small>"#,
+            );
         }
         out.push_str("</div>");
     }
@@ -954,14 +1128,21 @@ impl<'a> Page<'a> {
         }
     }
 
+    /// Whether the list left out a change on this line.
+    fn omits(&self, line: &Line) -> bool {
+        [(BASE, line.base), (OTHER, line.other)].into_iter().any(|(s, at)| {
+            let side = &self.sides[s];
+            at.is_some_and(|at| side.omitted_in.contains(&(side.parts[at], None)))
+        })
+    }
+
     fn row_of(&self, line: &Line) -> Row {
-        let automatic = || matches!(self.block(line), Block::Paragraph(p) if p.is_computed_only());
         if !self.on_line(line).is_empty() {
             Row::Changed
-        } else if line.status == Status::Same || automatic() {
-            Row::Same
-        } else {
+        } else if self.omits(line) {
             Row::Filtered
+        } else {
+            Row::Same
         }
     }
 
@@ -986,11 +1167,7 @@ impl<'a> Page<'a> {
                 self.gap(out, side, line, row, moved);
             }
             if side == BASE {
-                if row == Row::Filtered {
-                    out.push_str(r#"<div class="mid"><small>표시 제외</small></div>"#);
-                } else {
-                    self.tags(out, &list, matches!(self.block(line), Block::Table(_)));
-                }
+                self.tags(out, &list, matches!(self.block(line), Block::Table(_)), self.omits(line));
             }
         }
         out.push_str("</div>");
@@ -1038,7 +1215,7 @@ impl<'a> Page<'a> {
                 }
                 Some(Part::Section(k)) => self.section(out, side, k, unit),
                 Some(part) => {
-                    let spot = Spot::of(part);
+                    let spot = Spot { unit: Some(n), ..Spot::of(part) };
                     let _ = write!(
                         out,
                         "<div{}><small>{}</small>",
@@ -1048,12 +1225,14 @@ impl<'a> Page<'a> {
                     let blocks = self.unit_blocks(side, part);
                     let mut flow = self.flow(side, spot, true);
                     self.blocks(out, blocks, &mut flow);
-                    self.numbering(out, &flow, &all_paragraphs(blocks));
+                    self.details(out, &flow, &all_paragraphs(blocks));
                     out.push_str("</div>");
                 }
             }
             if side == BASE {
-                self.tags(out, &unit.changes, false);
+                let omits =
+                    |s: usize| unit.sides[s].is_some_and(|part| self.sides[s].omitted_in.contains(&(part, Some(n))));
+                self.tags(out, &unit.changes, false, omits(BASE) || omits(OTHER));
             }
         }
         out.push_str("</div>");
@@ -1109,6 +1288,55 @@ const fn side_class(side: usize) -> &'static str {
 
 fn span(cell: &Cell) -> usize {
     (cell.span as usize).clamp(1, MAX_SPAN)
+}
+
+/// Each row's cells with the grid column they start in.
+fn starts(t: &Table) -> Vec<Vec<(usize, &Cell)>> {
+    t.rows
+        .iter()
+        .map(|r| {
+            let mut column = (r.before as usize).min(MAX_SPAN);
+            let place = |c| {
+                let at = column;
+                column += span(c);
+                (at, c)
+            };
+            r.cells.iter().map(place).collect()
+        })
+        .collect()
+}
+
+/// A table row of cells over the columns no cell in `above` covers, the
+/// first with `text`.
+fn free_cells(
+    out: &mut String,
+    class: &str,
+    above: &BTreeMap<usize, (usize, usize)>,
+    width: usize,
+    rows: usize,
+    text: &str,
+) {
+    let _ = write!(out, r#"<tr class="{class}">"#);
+    let (mut from, mut text) = (0, text);
+    for (column, columns) in above.iter().map(|(at, (n, _))| (*at, *n)).chain([(width, 0)]) {
+        if column > from {
+            let rowspan = if rows > 1 { format!(r#" rowspan="{rows}""#) } else { String::new() };
+            let _ = write!(out, r#"<td colspan="{}"{rowspan}>{}</td>"#, column - from, std::mem::take(&mut text));
+        }
+        from = column + columns;
+    }
+    out.push_str("</tr>");
+}
+
+/// The computed results of a paragraph, in UTF-16 units of its text.
+fn computed_units(p: &Paragraph) -> Vec<(u32, u32)> {
+    let (mut at, mut unit) = (0, 0);
+    let mut to = |byte: usize| {
+        unit += units(&p.text[at..byte]);
+        at = byte;
+        unit
+    };
+    p.computed.iter().map(|r| (to(r.start), to(r.end))).collect()
 }
 
 /// Which items are marked or within [`CONTEXT`] of one that is.
@@ -1189,25 +1417,38 @@ fn page_setup(s: &Section) -> Vec<(&'static str, String)> {
 }
 
 /// The notes, headers, footers, and sections with changes, in the order the
-/// comparison lists them. Their changes' ids share all but the last part
-/// (`note:f1:f1:`), which names the unit on each side.
-fn units_of(changes: &[Change]) -> Vec<Unit> {
-    let mut out: Vec<Unit> = Vec::new();
-    let mut by_name: HashMap<&str, usize> = HashMap::new();
-    for (n, c) in changes.iter().enumerate() {
-        let Some((name, _)) = c.id.rsplit_once(':') else { continue };
-        let mut parts = name.split(':');
-        let (Some(part), Some(base), Some(other)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        if part == "body" {
-            continue;
+/// comparison lists them.
+struct Units<'a> {
+    list: Vec<Unit>,
+    by_name: HashMap<&'a str, usize>,
+}
+
+impl<'a> Units<'a> {
+    fn new(changes: &'a [Change]) -> Self {
+        let mut out = Units { list: Vec::new(), by_name: HashMap::new() };
+        for (n, c) in changes.iter().enumerate() {
+            let Some(name) = unit_name(&c.id) else { continue };
+            let mut parts = name.split(':');
+            let (Some(part), Some(base), Some(other)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let k = *out.by_name.entry(name).or_insert_with(|| {
+                out.list.push(Unit { sides: [base, other].map(|side| Spot::named(part, side)), changes: Vec::new() });
+                out.list.len() - 1
+            });
+            out.list[k].changes.push(n);
         }
-        let k = *by_name.entry(name).or_insert_with(|| {
-            out.push(Unit { sides: [base, other].map(|side| Spot::named(part, side)), changes: Vec::new() });
-            out.len() - 1
-        });
-        out[k].changes.push(n);
+        out
     }
-    out
+
+    /// The number of the unit a change is in, if it has a listed change.
+    fn of(&self, id: &str) -> Option<usize> {
+        unit_name(id).and_then(|name| self.by_name.get(name)).copied()
+    }
+}
+
+/// A unit's changes' ids share all but the last part (`note:f1:f1:`), which
+/// names the unit on each side.
+fn unit_name(id: &str) -> Option<&str> {
+    id.rsplit_once(':').map(|(name, _)| name).filter(|name| !name.starts_with("body:"))
 }
 
 /// An outline entry: a heading, or a group after the body.
@@ -1226,9 +1467,10 @@ fn render_within(
     caps: Caps,
 ) -> String {
     let changes = &comparison.changes;
-    let units = units_of(changes);
+    let units = Units::new(changes);
+    let omitted = &comparison.pairing.omitted;
     let mut unit_at = HashMap::new();
-    for (n, unit) in units.iter().enumerate() {
+    for (n, unit) in units.list.iter().enumerate() {
         for side in [BASE, OTHER] {
             if let Some(part) = unit.sides[side] {
                 unit_at.entry((side, part)).or_insert(n);
@@ -1237,8 +1479,8 @@ fn render_within(
     }
     let page = Page {
         changes,
-        tables: &comparison.pairing.tables,
-        sides: [Side::new(base, changes, BASE), Side::new(other, changes, OTHER)],
+        pairing: &comparison.pairing,
+        sides: [(base, BASE), (other, OTHER)].map(|(doc, side)| Side::new(doc, changes, omitted, &units, side)),
         unit_at,
         caps,
         room: Counter::new(caps.pictures),
@@ -1247,10 +1489,9 @@ fn render_within(
 
     let mut main = String::new();
     let mut outline = body(&mut main, &page, &comparison.pairing.body);
-    groups(&mut main, &page, &units, &mut outline);
+    groups(&mut main, &page, &units.list, &mut outline);
 
     let title = format!("{} ↔ {}", report.base, report.other);
-    let hash = |text: &str| base64(&sha256(text.as_bytes()));
     let mut out = String::with_capacity(main.len() + STYLE.len() + SCRIPT.len() + (1 << 14));
     let _ = write!(
         out,
@@ -1260,8 +1501,8 @@ fn render_within(
             r#"style-src 'sha256-{}'; script-src 'sha256-{}'; base-uri 'none'; form-action 'none'">"#,
             r#"<meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>{}</style></head>"#
         ),
-        hash(STYLE),
-        hash(SCRIPT),
+        STYLE_HASH,
+        SCRIPT_HASH,
         esc(&title),
         STYLE
     );
@@ -1304,12 +1545,13 @@ fn render_within(
     let _ = write!(
         out,
         concat!(
-            r#"<footer>빈 문단과 바뀌지 않은 각주·미주, 머리글·바닥글, 쪽 설정은 싣지 않습니다. "#,
+            r#"<footer>빈 문단과 {} 각주·미주, 머리글·바닥글, 쪽 설정은 싣지 않습니다. "#,
             r#"서식은 글에 직접 준 굵게·기울임·밑줄만 보이며 비교하지 않습니다.{}</footer></main></div>"#,
             "<script>{}</script></body></html>\n"
         ),
+        if omitted.is_empty() { "바뀌지 않은" } else { "바뀌지 않았거나 표시에서 제외한" },
         if page.trimmed.get() {
-            " 파일이 커지지 않도록 바뀌지 않은 내용 일부를 생략했고, 생략한 자리에 표시했습니다."
+            " 파일이 커지지 않도록 내용 일부를 생략했고, 생략한 자리에 표시했습니다."
         } else {
             ""
         },
@@ -1399,14 +1641,16 @@ fn body(out: &mut String, page: &Page<'_>, lines: &[Line]) -> Vec<Entry> {
     }
 
     let mut outline: Vec<Entry> = Vec::new();
-    if titles.first().is_some_and(Option::is_none) {
-        outline.push(Entry { href: "#r0".to_owned(), level: 0, title: "문서 시작".to_owned(), changes: 0 });
+    // A moved block counts, and a moved heading stands, where it went.
+    let left = |l: &Line| l.status == Status::Moved && l.other.is_none();
+    let opening = lines.iter().zip(&titles).take_while(|(l, title)| title.is_none() || left(l)).count();
+    if opening > 0 {
+        outline
+            .push(Entry { href: format!("#r{}", targets[0]), level: 0, title: "문서 시작".to_owned(), changes: 0 });
     }
     let lowest = titles.iter().flatten().map(|(level, _)| *level).min().unwrap_or(0);
     for (n, line) in lines.iter().enumerate() {
-        // A moved block counts, and a moved heading stands, where it went.
-        let left = line.status == Status::Moved && line.other.is_none();
-        if let Some((level, title)) = titles[n].as_ref().filter(|_| !left) {
+        if let Some((level, title)) = titles[n].as_ref().filter(|_| !left(line)) {
             outline.push(Entry {
                 href: format!("#r{}", targets[n]),
                 level: level - lowest,
@@ -1414,8 +1658,11 @@ fn body(out: &mut String, page: &Page<'_>, lines: &[Line]) -> Vec<Entry> {
                 changes: 0,
             });
         }
-        if !left && let Some(entry) = outline.last_mut() {
-            entry.changes += page.on_line(line).len();
+        // A moved table may also have lost a cell or picture, shown only
+        // where it was.
+        let counted = |n: &&usize| !left(line) || page.changes[**n].other.is_none();
+        if let Some(entry) = outline.last_mut() {
+            entry.changes += page.on_line(line).iter().filter(counted).count();
         }
     }
     outline
@@ -1530,6 +1777,13 @@ mod tests {
         for (text, coded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
             assert_eq!(base64(text.as_bytes()), coded);
         }
+    }
+
+    #[test]
+    fn the_policy_names_the_style_and_script_by_their_hashes() {
+        use sha2::Digest as _;
+        let hash = |text: &str| base64(&sha2::Sha256::digest(text.as_bytes()));
+        assert_eq!((STYLE_HASH, SCRIPT_HASH), (hash(STYLE).as_str(), hash(SCRIPT).as_str()), "the constants are stale");
     }
 
     #[test]

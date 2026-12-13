@@ -69,7 +69,10 @@
     here(at);
   }
   function step(d) {
-    if (total) select(cur < 0 ? (d > 0 ? 0 : total - 1) : (cur + d + total) % total, true);
+    if (!total) return;
+    // On a narrow window it would cover where this leads.
+    outline(false);
+    select(cur < 0 ? (d > 0 ? 0 : total - 1) : (cur + d + total) % total, true);
   }
   document.getElementById('next').onclick = function () { step(1); };
   document.getElementById('prev').onclick = function () { step(-1); };
@@ -115,6 +118,11 @@
   }
   document.addEventListener('keydown', function (e) {
     if (typing(e.target) || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape' && body.classList.contains('toc')) {
+      outline(false);
+      tocbtn.focus();
+      return;
+    }
     var k = letter(e);
     if (k === 'n' || k === 'j') step(1);
     else if (k === 'p' || k === 'k') step(-1);

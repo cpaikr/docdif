@@ -274,26 +274,61 @@ fn already_exists(path: &Path) -> Failure {
         .into()
 }
 
-/// Writes the output file. Without `--force` the file is created only if
-/// it is still absent when written: `check_output` ran before the
-/// comparison, and another process may have made the file since.
+/// Writes the output file: to a temporary file beside it, moved into place
+/// once whole, so a failure leaves what was there and nothing else. Without
+/// `--force` the move fails if the file exists by then: `check_output` ran
+/// before the comparison, and another process may have made it since.
 fn write_output(path: &Path, text: &str, force: bool) -> Result<(), Failure> {
     use std::io::Write as _;
-    let io =
-        |e: std::io::Error| Failure::from(Error::new(ErrorCode::IoError, format!("writing {}: {e}", path.display())));
-    if force {
-        return std::fs::write(path, text).map_err(io);
+    replace(path, force, |file| file.write_all(text.as_bytes())).map_err(|e| {
+        if !force && e.kind() == std::io::ErrorKind::AlreadyExists {
+            already_exists(path)
+        } else {
+            Error::new(ErrorCode::IoError, format!("writing {}: {e}", path.display())).into()
+        }
+    })
+}
+
+/// Puts what `write` writes at `path`, all of it or nothing.
+fn replace(
+    path: &Path,
+    force: bool,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut path = path.to_owned();
+    if force && path.exists() {
+        // A file this process may not write stays; a move would ask only
+        // for the folder's leave.
+        let mut old = std::fs::OpenOptions::new().write(true).open(&path)?;
+        if !old.metadata()?.is_file() {
+            // A device or a pipe is written to, not replaced.
+            return write(&mut old);
+        }
+        // Through a link, to the file it names.
+        path = path.canonicalize()?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { already_exists(path) } else { io(e) })?;
-    file.write_all(text.as_bytes()).map_err(io)
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".docdif-");
+    #[cfg(unix)]
+    {
+        // As any new file, less the umask; a temporary file is private.
+        use std::os::unix::fs::PermissionsExt as _;
+        let old = std::fs::metadata(&path).ok().filter(|_| force);
+        builder.permissions(old.map_or_else(|| std::fs::Permissions::from_mode(0o666), |m| m.permissions()));
+    }
+    let mut file = builder.tempfile_in(folder)?;
+    write(file.as_file_mut())?;
+    file.as_file().sync_all()?;
+    // Dropped in an error, the temporary file is removed.
+    if force { file.persist(&path) } else { file.persist_noclobber(&path) }.map(drop).map_err(|e| e.error)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::path::Path;
+
     #[test]
     fn an_output_made_after_the_check_is_not_replaced_without_force() {
         let dir = std::env::temp_dir().join(format!("docdif-write-output-{}", std::process::id()));
@@ -309,5 +344,62 @@ mod tests {
         super::write_output(&path, "ours", true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The names in a folder.
+    fn names(dir: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.collect()
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_old_file_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        let partly = |file: &mut std::fs::File| {
+            file.write_all(b"<!doctype")?;
+            Err(std::io::Error::other("the disk is full"))
+        };
+        for force in [false, true] {
+            assert!(super::replace(&path, force, partly).is_err());
+            assert!(names(dir.path()).is_empty());
+        }
+        std::fs::write(&path, "the last report").unwrap();
+        assert!(super::replace(&path, true, partly).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the last report");
+        assert_eq!(names(dir.path()), ["report.html"]);
+    }
+
+    #[test]
+    fn a_file_made_while_writing_is_not_replaced_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        let write = |file: &mut std::fs::File| {
+            std::fs::write(&path, "theirs")?;
+            file.write_all(b"ours")
+        };
+        let error = super::replace(&path, false, write).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), ["report.html"]);
+        super::replace(&path, true, |file| file.write_all(b"ours")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
+        assert_eq!(names(dir.path()), ["report.html"]);
+    }
+
+    #[test]
+    fn a_read_only_file_is_kept_even_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        std::fs::write(&path, "kept").unwrap();
+        let open = std::fs::metadata(&path).unwrap().permissions();
+        let mut closed = open.clone();
+        closed.set_readonly(true);
+        std::fs::set_permissions(&path, closed).unwrap();
+        let failure = super::write_output(&path, "ours", true).unwrap_err();
+        assert_eq!(failure.code, "io_error");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        assert_eq!(names(dir.path()), ["report.html"]);
+        std::fs::set_permissions(&path, open).unwrap();
     }
 }

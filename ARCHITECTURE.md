@@ -82,13 +82,16 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     from text. Each pairing runs in a fixed orientation and is turned
     round, so swapping inputs mirrors the result. `Comparison::pairing`
     keeps the lines of the body and of each paired table as they align, for
-    the report; it is not in the JSON;
+    the report, with the changes `--kind` and `--limit` left out, so that
+    the report never calls their places the same, and which paragraphs each
+    numbering change is of. It is not in the JSON;
   - [html.rs](crates/docdif/src/docx/html.rs): the HTML report, from the
     two documents and the comparison. It finds each change on the page by
     the change's place and numbers it by its index in `changes`
     (`data-c`), which is all its script works from. The style and script
-    are files beside it, compiled in. [DESIGN.md](DESIGN.md) owns its look
-    and its limits;
+    are files beside it, compiled in; `html.rs` holds their hashes for the
+    page's policy, and a test prints the new ones after an edit.
+    [DESIGN.md](DESIGN.md) owns its look and its limits;
   - [views.rs](crates/docdif/src/docx/views.rs): the `inspect`, `text`,
     and `revisions` results and every command's `--format text` listing.
 
@@ -110,8 +113,6 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   changed to name Word documents, and the review fixes marked "Not in
   pptdif" (listed in [TODO.md](TODO.md) for the siblings). `xml` keeps
   helpers only pptdif uses, hence its `dead_code` allowance in `lib.rs`.
-  [sha256.rs](crates/docdif/src/sha256.rs) is docdif's own, for the hashes
-  in the report's content security policy.
 - [`crates/docdif-cli`](crates/docdif-cli/src/main.rs) parses arguments
   (clap), runs one command, and writes one stdout document
   ([envelope.rs](crates/docdif-cli/src/envelope.rs)). It will own the one
@@ -156,7 +157,8 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 - **The report is inert.** One file, no request to anywhere; document text
   is escaped wherever it stands and never becomes an id, a style, or
   script; a content security policy with hashes holds if an escape is
-  missed. `tests/html.rs` checks this of every report it makes.
+  missed. `tests/html.rs` checks this of every report it makes, those of
+  generated document pairs included.
 - **Confidentiality.** Nothing derived from `fixtures/private/` reaches a
   committed file or check output beyond counts.
 
@@ -198,6 +200,8 @@ Contract version 1, shared in shape with xldif and pptdif:
 - `compare -o FILE` writes the result alone (indented JSON, the text
   listing, or the report) to the file, and stdout carries the envelope with a summary
   and the output path as given. The output is never an input, even with
-  `--force`.
+  `--force`. It is written beside the file and moved into place whole: a
+  failure leaves the old file, and without `--force` one that appears
+  meanwhile stays.
 - A PDF or HWPX input is `unsupported_format` until its reader exists;
   two inputs of different formats are `format_mismatch`.

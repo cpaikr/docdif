@@ -36,7 +36,12 @@ the style and script are
   bold, italic, and underline are drawn where the document's own runs have
   them, so a mark never uses weight.
 - A dotted underline is text Word computes: a field's result, or a number
-  that moved because of a paragraph before it. It is never a change.
+  that moved because of a paragraph before it. It is never a change. Where
+  the field itself was changed and its result reads the same, the result
+  alone is marked, and the fields stand under 필드 지정 변경.
+- Of several numbers in a cell, note, or header, only those renumbered are
+  boxed.
+- A change inside a wide or merged cell is marked on the cell covering it.
 - The selected change has a 2px graphite outline on both sides.
 - A moved block is drawn at both places, each with a link to the other. One
   moved and edited shows its old wording again at the new place, so the
@@ -49,10 +54,12 @@ the style and script are
   every fold, and unticking it opens them all.
 - **Limits.** `--limit` does not apply: a person reading the report could
   not tell that some changes are missing. `--kind` does, and the report
-  names what it left out and tags those rows 표시 제외. Changes are never
-  dropped for size. Past 48 MB, unchanged runs are counted instead of drawn;
-  a table over 200 rows keeps its first three rows and those near a change;
-  a table only one file has shows its first 1,000 rows. Each place says so.
+  names what it left out and tags those rows 표시 제외, beside the buttons
+  of the changes it lists. Changes are never dropped for size. Past 48 MB,
+  unchanged runs are counted instead of drawn; a table over 200 rows keeps
+  its first three rows and those near a change; a table only one file has
+  shows its first 1,000 rows. Each place says so, and says 같은 only of rows
+  both files have alike.
 - **Pictures.** A changed picture is embedded when its bytes are PNG, JPEG,
   or GIF (by content, not name), up to 1 MB and 40 million pixels each and
   8 MB a report, because a reader cannot judge two hashes. SVG, EMF, and

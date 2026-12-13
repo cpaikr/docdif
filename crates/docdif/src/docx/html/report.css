@@ -108,6 +108,7 @@ ins { background: var(--ins); color: var(--ins-ink); text-decoration-line: under
 .tag::before { content: ""; position: absolute; left: 6px; top: 3px; width: 5px; height: 10px; border: solid var(--c); border-width: 0 2px 2px 0; transform: rotate(40deg); }
 .tag:hover { border-color: var(--strong); background: var(--paper); }
 .tag.chg { --c: var(--ink); } .tag.del { --c: var(--del-ink); } .tag.ins { --c: var(--ins-ink); } .tag.mov { --c: var(--mov-ink); } .tag.num { --c: var(--num-ink); }
+.cut { padding-left: 18px; word-break: keep-all; }
 .tag.cur { border-color: var(--ink); background: var(--paper); }
 .cur:not(.tag) { outline: 2px solid var(--ink); outline-offset: -2px; }
 
@@ -117,6 +118,7 @@ table { border-collapse: collapse; min-width: 50%; font-size: 13px; line-height:
 td { min-width: 3.5em; height: 28px; padding: 3px 8px; border: 1px solid #c9c6bd; vertical-align: top; font-variant-numeric: tabular-nums; background-clip: padding-box; }
 td .p { padding-left: 0; }
 td.void { border: 0; }
+tr.gap { height: 28px; }
 tr.gap td { background: var(--hatch); }
 tr.left td { color: var(--muted); font-size: 11px; }
 .b td.d.chg { background: #fdf2f0; box-shadow: inset 0 0 0 1px var(--del-ink); } .o td.d.chg { background: #f0f8f3; box-shadow: inset 0 0 0 1px var(--ins-ink); }
