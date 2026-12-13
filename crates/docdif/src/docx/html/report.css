@@ -116,7 +116,7 @@ ins { background: var(--ins); color: var(--ins-ink); text-decoration-line: under
 .tw { overflow-x: auto; margin: 4px 0; }
 table { border-collapse: collapse; min-width: 50%; font-size: 13px; line-height: 1.55; }
 td { min-width: 3.5em; height: 28px; padding: 3px 8px; border: 1px solid #c9c6bd; vertical-align: top; font-variant-numeric: tabular-nums; background-clip: padding-box; }
-td .p { padding-left: 0; }
+td .step { padding-left: 0; }
 td.void { border: 0; }
 tr.gap { height: 28px; }
 tr.gap td { background: var(--hatch); }

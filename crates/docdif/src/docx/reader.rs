@@ -741,6 +741,9 @@ struct Reader<'s> {
     /// may be kept.
     image_parts: BTreeMap<u64, ImagePart>,
     image_room: usize,
+    /// Inside a table row or cell that is gone in this view: its pictures
+    /// are not read, and take no room from those that stay.
+    gone: bool,
     /// Reads a package member's bytes.
     load: Load<'s>,
     /// Sections read as written, all changes shown, for revision
@@ -870,6 +873,7 @@ impl<'s> Reader<'s> {
             hashes: HashMap::new(),
             image_parts: BTreeMap::new(),
             image_room: MAX_IMAGE_BYTES,
+            gone: false,
             load,
             written_sections: 0,
             final_section: false,
@@ -1747,7 +1751,7 @@ impl<'s> Reader<'s> {
     fn drawing(&mut self, p: &mut Parser<'_>, element: &str, keep: bool, para: &mut Paragraph) -> Result<(), Error> {
         let mut found = Found::default();
         self.object(p, false, &mut found)?;
-        if !keep {
+        if !keep || self.gone {
             return Ok(());
         }
         // An embedded object's picture is its preview, not a picture.
@@ -1985,7 +1989,11 @@ impl<'s> Reader<'s> {
                         if body {
                             self.at = Location::Table { table, row, column: Some(column) };
                         }
-                        if let Some(mut cell) = self.cell(p)? {
+                        let around = self.gone;
+                        self.gone |= !keep;
+                        let cell = self.cell(p)?;
+                        self.gone = around;
+                        if let Some(mut cell) = cell {
                             cell.span = cell.span.min(room(columns, at));
                             at = at.saturating_add(cell.span);
                             out.cells.push(cell);
@@ -2050,7 +2058,10 @@ impl<'s> Reader<'s> {
                     }
                 }
                 Event::Start(e) => {
+                    let around = self.gone;
+                    self.gone |= !keep;
                     self.block(p, &e, false, &mut blocks, &mut pending)?;
+                    self.gone = around;
                 }
                 Event::End(_) => {
                     flush(&mut blocks, &mut pending);

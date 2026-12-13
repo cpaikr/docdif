@@ -132,11 +132,12 @@ fn showing(tags: &[Tag<'_>], n: usize) -> [Vec<usize>; 2] {
     out
 }
 
-/// The text of the element at `k` and of what it marks, without line breaks
+/// The text of the element at `k`, of what it marks, and of what it shows
+/// as computed, without line breaks
 /// or the text boxes that are compared on their own.
-fn words(tags: &[Tag<'_>], k: usize) -> (String, String) {
-    let (mut all, mut marked) = (String::new(), String::new());
-    let (mut depth, mut in_mark, mut aside) = (0, 0, None);
+fn words(tags: &[Tag<'_>], k: usize) -> (String, String, String) {
+    let (mut all, mut marked, mut computed) = (String::new(), String::new(), String::new());
+    let (mut depth, mut in_mark, mut aside, mut in_field) = (0, 0, None, None);
     for (at, t) in tags.iter().enumerate().skip(k) {
         match t.name {
             "/del" | "/ins" => in_mark -= 1,
@@ -147,6 +148,9 @@ fn words(tags: &[Tag<'_>], k: usize) -> (String, String) {
             depth -= 1;
             if aside == Some(depth) {
                 aside = None;
+            }
+            if in_field == Some(depth) {
+                in_field = None;
             }
         } else if !["img", "input"].contains(&t.name) {
             let own = at > k && t.has_class("box") && tags[at + 1].text.starts_with("글상자");
@@ -160,6 +164,9 @@ fn words(tags: &[Tag<'_>], k: usize) -> (String, String) {
             {
                 aside = Some(depth);
             }
+            if t.has_class("f") {
+                in_field = Some(depth);
+            }
             depth += 1;
         }
         if depth == 0 {
@@ -170,9 +177,12 @@ fn words(tags: &[Tag<'_>], k: usize) -> (String, String) {
             if in_mark > 0 {
                 marked.push_str(t.text);
             }
+            if in_field.is_some() {
+                computed.push_str(t.text);
+            }
         }
     }
-    (plain(&all), plain(&marked))
+    (plain(&all), plain(&marked), plain(&computed))
 }
 
 /// Text of the page as the document has it, without line breaks.
@@ -192,13 +202,13 @@ fn check_marks(tags: &[Tag<'_>], c: &Comparison) {
         }
         let elements = showing(tags, n);
         for (side, text) in [&base.text, &other.text].into_iter().enumerate().filter(|(_, t)| !t.trim().is_empty()) {
-            let drawn: Vec<(String, String)> = elements[side].iter().map(|&k| words(tags, k)).collect();
+            let drawn: Vec<(String, String, String)> = elements[side].iter().map(|&k| words(tags, k)).collect();
             if base.text == other.text {
-                let fields = |marked: &str| !marked.contains(char::is_alphabetic);
                 assert!(
-                    drawn.iter().any(
-                        |(all, marked)| all.split_whitespace().eq(plain(text).split_whitespace()) && fields(marked)
-                    ),
+                    drawn.iter().any(|(all, marked, computed)| (all.contains("개 생략")
+                        || all.split_whitespace().collect::<String>()
+                            == plain(text).split_whitespace().collect::<String>())
+                        && marked == computed),
                     "{}: {drawn:?}",
                     change.id
                 );
@@ -213,7 +223,11 @@ fn check_marks(tags: &[Tag<'_>], c: &Comparison) {
                 },
             );
             let expected = expected.replace('\n', "");
-            assert!(drawn.iter().any(|(_, marked)| *marked == expected), "{}: {expected:?} not {drawn:?}", change.id);
+            assert!(
+                drawn.iter().any(|(_, marked, _)| *marked == expected),
+                "{}: {expected:?} not {drawn:?}",
+                change.id
+            );
         }
     }
 }
@@ -321,7 +335,7 @@ fn a_document_against_itself_says_nothing_changed() {
     let (html, c) = report(&a, &b, &only);
     assert!(c.changes.is_empty());
     assert!(!html.contains("차이가 없습니다.") && html.contains("표시하지 않은 차이: 문단 "));
-    assert!(html.contains("표시 제외"));
+    assert!(html.contains("표시 제외") && html.contains("<b id=\"pos\">표시할 차이 없음</b>"));
 }
 
 /// Text that would do harm, or break the page, anywhere it is not escaped.
@@ -607,7 +621,10 @@ fn a_header_opposite_two_others_shows_each_pairs_own_marks() {
 
 #[test]
 fn a_changed_field_marks_its_result_alone() {
-    let text = |code: &str| format!("<w:p>{}{}{}</w:p>", run("See clause "), field_runs(code, "4"), run(" first."));
+    let text = |code: &str| {
+        let result = if code.contains("\\r") { "4" } else { "Appendix A" };
+        format!("<w:p>{}{}{}</w:p>", run("See clause "), field_runs(code, result), run(" first."))
+    };
     let in_body = |code: &str| with_headings(&text(code));
     let in_cell = |code: &str| {
         with_headings(&format!("<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", text(code)))
@@ -620,6 +637,9 @@ fn a_changed_field_marks_its_result_alone() {
         assert!(html.contains("<span>REF Alpha \\r</span>") && html.contains("<span>REF Bravo \\r</span>"));
         assert_eq!(html.matches("See clause <del><span class=\"f\"").count(), 1);
         assert_eq!(html.matches("</span></ins> first.").count(), 1);
+        let html = of(&build("REF Alpha"), &build("REF Bravo")).0;
+        assert_eq!(html.matches(">Appendix A</span></del> first.").count(), 1);
+        assert_eq!(html.matches(">Appendix A</span></ins> first.").count(), 1);
     }
 }
 
@@ -676,6 +696,62 @@ fn what_follows_a_cut_nested_table_keeps_its_marks() {
     assert_eq!(c.changes.len(), 2);
     assert!(html.contains("fee is <del>ten</del> a") && html.contains("fee is <ins>twelve</ins> a"));
     assert_eq!(html.matches("나머지 행 100개 생략").count(), 2);
+}
+
+#[test]
+fn a_cut_nested_table_keeps_rows_changed_without_marked_words() {
+    let nested = |last: &str, rest: &str| {
+        let mut each: Vec<String> = (0..1100).map(|n| cell("", &format!("{rest} {n}"))).collect();
+        each[1050] = format!("<w:tc>{last}</w:tc>");
+        rows(&each)
+    };
+    let field = |code: &str| nested(&format!("<w:p>{}</w:p>", field_runs(code, "Appendix A")), "Volume");
+    let header = |inner: &str| numbered_document(&paragraph("The body stays.")).header(HeaderType::Default, inner);
+    let (html, c) = of(&header(&field("REF Alpha")), &header(&field("REF Bravo")));
+    assert_eq!(c.changes.len(), 1);
+    assert!(html.contains("<del><span class=\"f\"") && html.matches("나머지 행 50개 생략").count() == 2);
+    // A number alone.
+    let number = |level| nested(&numbered(1, level, "The last duty."), "Volume");
+    let (html, _) = of(&header(&number(1)), &header(&number(2)));
+    assert_eq!(html.matches("<span class=\"no edited\">").count(), 2);
+    // All of the text.
+    let (html, c) = of(&header(&nested(&paragraph("x"), "Volume")), &header(&nested(&paragraph("y"), "열둘")));
+    assert!(c.changes[0].marks.is_none());
+    assert!(html.contains("<del>Volume 1099</del>") && !html.contains("생략</td>"));
+}
+
+#[test]
+fn rows_of_a_table_that_lost_a_column_are_not_called_the_same() {
+    let build = |weight: &str, fee: &str| {
+        let each = (0..500).map(|n| cell("", &format!("Volume {n}")) + weight + &cell("", &format!("Shelf {n}")));
+        with_headings(&(rows(&each.collect::<Vec<_>>()) + &paragraph(&format!("The closing fee is {fee} a volume."))))
+    };
+    let (a, b) = (build(&cell("", "Light"), "ten"), build("", "twelve"));
+    for html in [of(&a, &b).0, filtered(&a, &b, Kind::Text)] {
+        assert!(html.contains("나머지 행") && !html.contains("같은 행"));
+    }
+}
+
+#[test]
+fn a_gap_beside_a_very_wide_table_covers_all_of_it() {
+    let wide = cell("", "The anchor of the row.") + &cell(r#"<w:gridSpan w:val="63"/>"#, "x").repeat(40);
+    let added = cell("", "An added row of other words.");
+    let (html, _) =
+        of(&with_headings(&rows(std::slice::from_ref(&wide))), &with_headings(&rows(&[wide.clone(), added])));
+    let gap = html.split("<tr class=\"gap\">").nth(1).unwrap().split("</tr>").next().unwrap();
+    let spans = gap.split("colspan=\"").skip(1).map(|s| s.split('"').next().unwrap().parse::<usize>().unwrap());
+    assert_eq!(spans.collect::<Vec<_>>(), [1000, 1000, 521]);
+    assert_eq!(gap.matches("이 문서에 없는 행").count(), 1);
+}
+
+#[test]
+fn a_list_step_is_told_from_an_indent_of_the_paragraphs_own() {
+    let own = r#"<w:p><w:pPr><w:ind w:left="568"/></w:pPr><w:r><w:t>Indented.</w:t></w:r></w:p>"#;
+    let body =
+        format!("<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>{own}{}</w:tc></w:tr></w:tbl>", numbered(1, 1, "A duty."));
+    let html = of(&numbered_document(&body), &numbered_document(&body)).0;
+    assert!(html.contains(r#"<div class="p i2">"#) && html.contains(r#"<div class="p i1 step">"#));
+    assert!(html.contains("td .step { padding-left: 0; }"));
 }
 
 #[test]
@@ -874,7 +950,7 @@ mod generated {
         }
         out += &run(&format!("{} {}", WORDS[t.words], LAST[t.last]));
         if let Some(field) = t.field {
-            out += &field_runs(["REF Alpha", "REF Bravo", "PAGE"][field], "4");
+            out += &field_runs(["REF Alpha", "REF Bravo", "PAGE"][field], "Appendix A");
         }
         if let Some(picture) = t.picture {
             out += &picture_run(&format!("rId9{picture}"));

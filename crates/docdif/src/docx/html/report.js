@@ -48,10 +48,14 @@
     links.forEach(function (a, k) {
       if (k === lo - 1) a.setAttribute('aria-current', 'location'); else a.removeAttribute('aria-current');
     });
-    if (lo && toc.offsetParent) {
-      var a = links[lo - 1], top = a.offsetTop;
-      if (top < toc.scrollTop || top + a.offsetHeight > toc.scrollTop + toc.clientHeight) toc.scrollTop = top - toc.clientHeight / 3;
-    }
+    follow();
+  }
+  // Scrolls the outline, if it shows, to its current entry.
+  function follow() {
+    var a = toc.querySelector('[aria-current]');
+    if (!a || !toc.clientHeight) return;
+    var top = a.offsetTop;
+    if (top < toc.scrollTop || top + a.offsetHeight > toc.scrollTop + toc.clientHeight) toc.scrollTop = top - toc.clientHeight / 3;
   }
   function select(n, scroll) {
     cur = n;
@@ -66,6 +70,7 @@
     if (!at) return;
     reveal(at);
     if (scroll) show(at, at.offsetHeight > window.innerHeight * 0.7 ? 'start' : 'center');
+    else jump++;
     here(at);
   }
   function step(d) {
@@ -87,6 +92,7 @@
     if (open) document.documentElement.style.setProperty('--under', document.querySelector('.ctl').getBoundingClientRect().bottom + 'px');
     body.classList.toggle('toc', open);
     tocbtn.setAttribute('aria-expanded', String(open));
+    if (open) follow();
   }
   tocbtn.onclick = function () { outline(!body.classList.contains('toc')); };
 

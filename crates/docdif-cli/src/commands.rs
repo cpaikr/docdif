@@ -274,10 +274,10 @@ fn already_exists(path: &Path) -> Failure {
         .into()
 }
 
-/// Writes the output file: to a temporary file beside it, moved into place
-/// once whole, so a failure leaves what was there and nothing else. Without
-/// `--force` the move fails if the file exists by then: `check_output` ran
-/// before the comparison, and another process may have made it since.
+/// Writes the output file. A failure leaves what was there and nothing
+/// else. Without `--force` a file that exists by then is kept too:
+/// `check_output` ran before the comparison, and another process may have
+/// made it since.
 fn write_output(path: &Path, text: &str, force: bool) -> Result<(), Failure> {
     use std::io::Write as _;
     replace(path, force, |file| file.write_all(text.as_bytes())).map_err(|e| {
@@ -289,23 +289,15 @@ fn write_output(path: &Path, text: &str, force: bool) -> Result<(), Failure> {
     })
 }
 
-/// Puts what `write` writes at `path`, all of it or nothing.
+/// Puts what `write` writes at `path`, all of it or nothing: a new file is
+/// written beside its place and moved there once whole.
 fn replace(
     path: &Path,
     force: bool,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let mut path = path.to_owned();
-    if force && path.exists() {
-        // A file this process may not write stays; a move would ask only
-        // for the folder's leave.
-        let mut old = std::fs::OpenOptions::new().write(true).open(&path)?;
-        if !old.metadata()?.is_file() {
-            // A device or a pipe is written to, not replaced.
-            return write(&mut old);
-        }
-        // Through a link, to the file it names.
-        path = path.canonicalize()?;
+    if force && (path.exists() || path.is_symlink()) {
+        return overwrite(path, write);
     }
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
@@ -314,14 +306,40 @@ fn replace(
     {
         // As any new file, less the umask; a temporary file is private.
         use std::os::unix::fs::PermissionsExt as _;
-        let old = std::fs::metadata(&path).ok().filter(|_| force);
-        builder.permissions(old.map_or_else(|| std::fs::Permissions::from_mode(0o666), |m| m.permissions()));
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
     let mut file = builder.tempfile_in(folder)?;
     write(file.as_file_mut())?;
     file.as_file().sync_all()?;
     // Dropped in an error, the temporary file is removed.
-    if force { file.persist(&path) } else { file.persist_noclobber(&path) }.map(drop).map_err(|e| e.error)
+    if force { file.persist(path) } else { file.persist_noclobber(path) }.map(drop).map_err(|e| e.error)
+}
+
+/// Writes over an existing file and, if that fails, puts back what it held.
+/// Another file moved into its place would take the folder's permissions:
+/// a report its owner had closed to others would open to them.
+fn overwrite(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        // A device or a pipe.
+        return write(&mut file);
+    }
+    let old = std::fs::read(path)?;
+    // Cut to length only after, so the old text's room on the disk is there
+    // to put it back.
+    let written = write(&mut file).and_then(|()| {
+        let end = file.stream_position()?;
+        file.set_len(end)?;
+        file.sync_all()
+    });
+    written.map_err(|e| {
+        let restored = file.rewind().and_then(|()| file.write_all(&old)).and_then(|()| file.set_len(old.len() as u64));
+        match restored {
+            Ok(()) => e,
+            Err(lost) => std::io::Error::new(e.kind(), format!("{e}; what it held could not be put back: {lost}")),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -385,6 +403,43 @@ mod tests {
         super::replace(&path, true, |file| file.write_all(b"ours")).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
         assert_eq!(names(dir.path()), ["report.html"]);
+    }
+
+    #[test]
+    fn a_file_written_over_is_still_the_same_file() {
+        // So it keeps its permissions, which another name for it shows.
+        let dir = tempfile::tempdir().unwrap();
+        let (path, name) = (dir.path().join("report.html"), dir.path().join("other-name.html"));
+        std::fs::write(&path, "a longer report than the next").unwrap();
+        std::fs::hard_link(&path, &name).unwrap();
+        super::replace(&path, true, |file| file.write_all(b"ours")).unwrap();
+        assert_eq!(std::fs::read_to_string(&name).unwrap(), "ours");
+        let longer = |file: &mut std::fs::File| {
+            file.write_all(b"longer than what was there")?;
+            Err(std::io::Error::other("the disk is full"))
+        };
+        assert!(super::replace(&path, true, longer).is_err());
+        assert_eq!(std::fs::read_to_string(&name).unwrap(), "ours");
+    }
+
+    #[test]
+    fn a_link_to_a_missing_file_is_kept_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("missing.html", &path);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("missing.html", &path);
+        if cfg!(windows) && made.is_err() {
+            // Windows lets only some accounts make links.
+            return;
+        }
+        made.unwrap();
+        for force in [false, true] {
+            assert!(super::write_output(&path, "ours", force).is_err());
+            assert!(path.is_symlink());
+            assert_eq!(names(dir.path()), ["report.html"]);
+        }
     }
 
     #[test]

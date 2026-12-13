@@ -991,6 +991,29 @@ fn an_image_is_kept_only_as_a_raster_type_a_browser_draws() {
 }
 
 #[test]
+fn pictures_in_rows_and_cells_gone_in_a_view_leave_room_for_the_rest() {
+    let big = |n: u8| [png([n, 0, 0]), vec![0; (1 << 20) - 200]].concat();
+    for (row, cell) in [
+        (format!("<w:trPr><w:del {BY}/></w:trPr>"), String::new()),
+        (String::new(), format!("<w:tcPr><w:cellDel {BY}/></w:tcPr>")),
+    ] {
+        let gone: String = (0..17).map(|n| picture_run(&format!("rIdB{n}"))).collect();
+        let stays = format!("<w:p>{}</w:p>", picture_run("rIdSmall"));
+        // One of them also stands in what stays.
+        let shared = format!("<w:p>{}</w:p>", picture_run("rIdB0"));
+        let body = format!(
+            "<w:tbl><w:tblPr/><w:tblGrid/><w:tr>{row}<w:tc>{cell}<w:p>{gone}</w:p></w:tc></w:tr></w:tbl>{stays}{shared}"
+        );
+        let doc = (0..17).fold(RawDocument::new(&body), |doc, n| {
+            doc.image("document.xml", &format!("rIdB{n}"), &format!("big{n}.png"), &big(n))
+        });
+        let doc = read(&doc.image("document.xml", "rIdSmall", "small.png", &png([9, 9, 9])), View::Accept);
+        assert_eq!(doc.images.len(), 2);
+        assert!(doc.images.values().all(|image| image.data.is_some()));
+    }
+}
+
+#[test]
 fn many_fields_open_at_once_read_in_linear_time() {
     // Field markers are sibling runs: nesting them costs no XML depth.
     // About 4 s in a debug build; the quadratic rescan it replaced took 23 s.

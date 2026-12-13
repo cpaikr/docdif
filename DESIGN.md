@@ -59,7 +59,7 @@ the style and script are
   unchanged runs are counted instead of drawn; a table over 200 rows keeps
   its first three rows and those near a change; a table only one file has
   shows its first 1,000 rows. Each place says so, and says 같은 only of rows
-  both files have alike.
+  both files have alike: not in a table that gained or lost a column.
 - **Pictures.** A changed picture is embedded when its bytes are PNG, JPEG,
   or GIF (by content, not name), up to 1 MB and 40 million pixels each and
   8 MB a report, because a reader cannot judge two hashes. SVG, EMF, and

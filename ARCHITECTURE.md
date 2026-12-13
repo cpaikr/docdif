@@ -200,8 +200,10 @@ Contract version 1, shared in shape with xldif and pptdif:
 - `compare -o FILE` writes the result alone (indented JSON, the text
   listing, or the report) to the file, and stdout carries the envelope with a summary
   and the output path as given. The output is never an input, even with
-  `--force`. It is written beside the file and moved into place whole: a
-  failure leaves the old file, and without `--force` one that appears
-  meanwhile stays.
+  `--force`. A new file is written beside its place and moved there whole;
+  without `--force` one that appears meanwhile stays. `--force` writes over
+  an existing file, which so keeps its permissions, and puts the old text
+  back if that fails; only a process killed in between leaves it partly
+  written.
 - A PDF or HWPX input is `unsupported_format` until its reader exists;
   two inputs of different formats are `format_mismatch`.

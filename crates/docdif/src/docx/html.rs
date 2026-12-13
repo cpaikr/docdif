@@ -78,15 +78,16 @@ const HEAD_ROWS: usize = 3;
 const TABLE_TAGS: usize = 3;
 /// As `diff` lays a table out.
 const MAX_SPAN: usize = 63;
-/// The most rows HTML lets a cell span.
+/// The most columns and rows HTML lets a cell span.
+const MAX_COLSPAN: usize = 1000;
 const MAX_ROWSPAN: usize = 65_000;
 
 const STYLE: &str = include_str!("html/report.css");
 const SCRIPT: &str = include_str!("html/report.js");
 /// Their SHA-256 in base64, by which the page's policy allows them and
 /// nothing else. A test checks them, and prints the new ones after an edit.
-const STYLE_HASH: &str = "a0N0cGqR7dFE6ljA+3JUZHf+dBJcCNxpgNzn6dxz/wE=";
-const SCRIPT_HASH: &str = "PgmoMVBhCdKOgzXEmdjxLq/7EdmKefvRNjTt/bp9wzg=";
+const STYLE_HASH: &str = "AIiPuiZpc1BdNpu/u0lVI7EDa2eH8UFAiY+hpDqx/dM=";
+const SCRIPT_HASH: &str = "wvC0pcV2gptxh4d1+dj6rUyejtknilO6U2+EoTIGrhk=";
 
 // ---------------------------------------------------------------------------
 // Text
@@ -420,6 +421,9 @@ struct Side<'a> {
     /// Table rows with a change in or on them, listed or not, as
     /// `(table, row)`.
     rows: HashSet<(usize, usize)>,
+    /// Tables with a column only this side has, listed or not: none of
+    /// their rows is the same on both.
+    reshaped: HashSet<usize>,
     /// Each note's 1-based number by its kind and id.
     notes: HashMap<(NoteKind, &'a str), usize>,
 }
@@ -454,6 +458,7 @@ impl<'a> Side<'a> {
             omitted_numbers: HashSet::new(),
             parts,
             rows: HashSet::new(),
+            reshaped: HashSet::new(),
             notes,
         };
         for (n, c) in changes.iter().chain(omitted).enumerate() {
@@ -462,6 +467,9 @@ impl<'a> Side<'a> {
             let spot = Spot { unit: units.of(&c.id), ..spot };
             if let (Part::Table(t), Some(r)) = (spot.part, spot.row) {
                 out.rows.insert((t, r));
+            }
+            if let (Part::Table(t), None, Some(_)) = (spot.part, spot.row, spot.column) {
+                out.reshaped.insert(t);
             }
             if n >= changes.len() {
                 out.omitted_in.insert((spot.part, spot.unit));
@@ -649,6 +657,10 @@ impl<'a> Page<'a> {
         };
         if steps > 0 {
             let _ = write!(class, " i{}", steps.min(8));
+            if p.indent == 0 {
+                // A table cell has no room for the steps.
+                class.push_str(" step");
+            }
         }
         let heading = p
             .outline
@@ -740,7 +752,8 @@ impl<'a> Page<'a> {
     }
 
     /// The rows drawn of a table inside a cell or unit: up to the cap, and
-    /// those holding a marked word or a changed picture or text box.
+    /// those holding a marked word, a changed number, or a changed picture or
+    /// text box.
     fn nested_rows(&self, t: &Table, flow: &Flow<'a>) -> Vec<Drawn> {
         let most = self.caps.lone_rows;
         if t.rows.len() <= most {
@@ -750,19 +763,25 @@ impl<'a> Page<'a> {
         let mut ahead = Flow { ..*flow };
         let mut out = Vec::new();
         for (r, row) in t.rows.iter().enumerate() {
-            let (at, pictures, boxes) = (ahead.at, ahead.pictures, ahead.boxes);
+            let (at, numbered, pictures, boxes) = (ahead.at, ahead.numbered, ahead.pictures, ahead.boxes);
             row.cells.iter().for_each(|c| ahead.skip(c));
             let marked = flow.marks.get(flow.marks.partition_point(|m| m.1 <= at));
+            let renumbered = flow.renumbered.get(flow.renumbered.partition_point(|k| *k < numbered));
+            // Where all the text or every field is marked, there are no
+            // ranges to look in.
+            let holds = |what: fn(&Paragraph) -> bool| {
+                let paragraphs = if flow.unit { all_paragraphs } else { cell_paragraphs };
+                row.cells.iter().any(|c| paragraphs(&c.blocks).into_iter().any(what))
+            };
             let keep = r < most
                 || marked.is_some_and(|m| m.0 < ahead.at)
+                || renumbered.is_some_and(|k| *k < ahead.numbered)
+                || (flow.whole && holds(|p| !p.text.trim().is_empty()))
+                || (flow.fields && holds(|p| !p.computed.is_empty()))
                 || (pictures..ahead.pictures).any(|k| found.contains_key(&Spot { picture: Some(k + 1), ..flow.spot }))
                 || (!flow.unit
                     && (boxes..ahead.boxes).any(|k| found.contains_key(&Spot { textbox: Some(k + 1), ..flow.spot })));
-            match out.last_mut() {
-                _ if keep => out.push(Drawn::Row(r)),
-                Some(Drawn::Left(left)) => left.end = r + 1,
-                _ => out.push(Drawn::Left(r..r + 1)),
-            }
+            if keep { out.push(Drawn::Row(r)) } else { leave_out(&mut out, r) }
         }
         out
     }
@@ -922,7 +941,7 @@ impl<'a> Page<'a> {
                 let covers = column..column + columns;
                 let (mut list, mut on_columns, mut starts) = (Vec::new(), Vec::new(), false);
                 if let Some(n) = top {
-                    starts = this.on_columns(n, &(column..column + 1)).next().is_some();
+                    starts = this.columns.contains_key(&(n, column + 1));
                     on_columns.extend(this.on_columns(n, &covers));
                     list.extend((r..next).flat_map(|x| this.on_cells(n, x, &covers)));
                 }
@@ -1000,11 +1019,10 @@ impl<'a> Page<'a> {
         let mut out = Vec::new();
         for (line, keep) in lines.iter().zip(keep) {
             let row = if side == BASE { line.base } else { line.other };
-            match (row, out.last_mut()) {
-                (Some(r), _) if keep => out.push(Drawn::Row(r)),
-                (Some(r), Some(Drawn::Left(left))) if left.end == r => left.end += 1,
-                (Some(r), _) => out.push(Drawn::Left(r..r + 1)),
-                (None, _) => out.push(Drawn::Gap),
+            match row {
+                Some(r) if keep => out.push(Drawn::Row(r)),
+                Some(r) => leave_out(&mut out, r),
+                None => out.push(Drawn::Gap),
             }
         }
         out
@@ -1063,8 +1081,9 @@ impl<'a> Page<'a> {
             }
             Block::Table(t) => {
                 let lines = self.table_lines(side, tables, t.rows.len());
-                let paired = tables[BASE].is_some() && tables[OTHER].is_some();
-                self.table(out, t, &lines, tables[side].map(|n| (n, paired)), &mut flow);
+                let same_rows =
+                    [BASE, OTHER].iter().all(|&s| tables[s].is_some_and(|n| !self.sides[s].reshaped.contains(&n)));
+                self.table(out, t, &lines, tables[side].map(|n| (n, same_rows)), &mut flow);
             }
         }
         out.push_str("</div>");
@@ -1290,6 +1309,15 @@ fn span(cell: &Cell) -> usize {
     (cell.span as usize).clamp(1, MAX_SPAN)
 }
 
+/// Leaves out row `r`, with the rows just before it if those are too.
+fn leave_out(out: &mut Vec<Drawn>, r: usize) {
+    let end = r + 1;
+    match out.last_mut() {
+        Some(Drawn::Left(left)) if left.end == r => left.end = end,
+        _ => out.push(Drawn::Left(r..end)),
+    }
+}
+
 /// Each row's cells with the grid column they start in.
 fn starts(t: &Table) -> Vec<Vec<(usize, &Cell)>> {
     t.rows
@@ -1319,9 +1347,11 @@ fn free_cells(
     let _ = write!(out, r#"<tr class="{class}">"#);
     let (mut from, mut text) = (0, text);
     for (column, columns) in above.iter().map(|(at, (n, _))| (*at, *n)).chain([(width, 0)]) {
-        if column > from {
+        while column > from {
             let rowspan = if rows > 1 { format!(r#" rowspan="{rows}""#) } else { String::new() };
-            let _ = write!(out, r#"<td colspan="{}"{rowspan}>{}</td>"#, column - from, std::mem::take(&mut text));
+            let columns = (column - from).min(MAX_COLSPAN);
+            let _ = write!(out, r#"<td colspan="{columns}"{rowspan}>{}</td>"#, std::mem::take(&mut text));
+            from += columns;
         }
         from = column + columns;
     }
@@ -1743,7 +1773,11 @@ fn header(out: &mut String, comparison: &Comparison, report: &Report<'_>) {
             r#"<span class="ln">번호 변경</span><span class="lf">자동 계산</span></div></header>"#
         ),
         off = off,
-        pos = if total == 0 { "차이 없음".to_owned() } else { format!("– / {total}") }
+        pos = match total {
+            0 if comparison.omitted.is_empty() => "차이 없음".to_owned(),
+            0 => "표시할 차이 없음".to_owned(),
+            _ => format!("– / {total}"),
+        }
     );
     let filtered: Vec<String> = Kind::ALL
         .into_iter()
