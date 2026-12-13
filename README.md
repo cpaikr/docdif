@@ -8,13 +8,14 @@ its side-by-side HTML report. Word (`.docx`, `.docm`) comes first, then
 PDF, HWP, and HWPX. Its results never depend on Word; Word is used only
 to convert inputs the reader rejects, such as `.doc`, where it is installed.
 
-**Status:** M3 is done: the body of a Word document (paragraphs, tables,
+**Status:** M4 is done: the body of a Word document (paragraphs, tables,
 tracked changes), its footnotes and endnotes, headers and footers, text
 boxes, pictures, and sections are read and compared, numbered paragraphs
 carry the label Word shows (제3조, 1.1, (a)), and what Word recomputes
 (page numbers, tables of contents, cross-references, dates, and the
-labels after an inserted clause) is counted apart. The HTML report is
-next (M4). See [PLAN.md](PLAN.md).
+labels after an inserted clause) is counted apart. An HTML report shows
+the two documents side by side. The agent skill and the first release are
+next (M5). See [PLAN.md](PLAN.md).
 
 ## Commands
 
@@ -38,6 +39,12 @@ has the details and examples.
   (default 500; 0 for all), `--all` (every block pair), `--revisions accept|reject` (default
   accept), `--base-revisions`/`--other-revisions`, `--align
   content|position`, and `-o FILE [--force]`.
+- `docdif compare BASE OTHER --format html -o report.html`: the side-by-side
+  report for people, one file that opens in a browser and fetches nothing.
+  `N` and `P` (or `J` and `K`) step through the changes. It shows every
+  change whatever `--limit` says. It holds the documents' text and changed
+  pictures, so it is as confidential as they are. [DESIGN.md](DESIGN.md)
+  describes it.
 - `docdif version` prints the version and contract; `docdif --version`
   prints the version.
 

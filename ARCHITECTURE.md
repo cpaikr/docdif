@@ -4,11 +4,11 @@
 shipped as a standalone executable. [README.md](README.md) owns commands
 and building; [PLAN.md](PLAN.md) owns the design decisions and milestones.
 This file describes what exists now and the boundaries new code must
-respect. As of M3 docdif reads a Word document's body (paragraphs and
+respect. As of M4 docdif reads a Word document's body (paragraphs and
 tables, tracked changes in either view), footnotes and endnotes, headers
 and footers, text boxes, pictures, fields, and sections, computes the
-label of every numbered paragraph, and compares two documents across all
-of them.
+label of every numbered paragraph, compares two documents across all of
+them, and writes the comparison as JSON, text, or an HTML report.
 
 ## Boundaries
 
@@ -53,7 +53,9 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     location (body, note, or header and footer), counts of content not
     compared, and reader warnings. `Paragraph::content` is the text with
     each computed result replaced by its field's instruction, which is
-    what comparison sees;
+    what comparison sees. `Paragraph::emphasis` and `indent`, and
+    `Document::images` (the small raster pictures themselves), are kept
+    for the report alone and never compared;
   - [diff.rs](crates/docdif/src/docx/diff.rs): body comparison. Blocks
     align as one sequence keyed by heading text with typed labels (제3조,
     1.1, (a)) dropped; paired tables align columns, then rows by their
@@ -78,7 +80,15 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     `header:s1.default:s1.default:header`, `section:s2:s2:section`,
     `body:p3:p4:numbering`), never
     from text. Each pairing runs in a fixed orientation and is turned
-    round, so swapping inputs mirrors the result;
+    round, so swapping inputs mirrors the result. `Comparison::pairing`
+    keeps the lines of the body and of each paired table as they align, for
+    the report; it is not in the JSON;
+  - [html.rs](crates/docdif/src/docx/html.rs): the HTML report, from the
+    two documents and the comparison. It finds each change on the page by
+    the change's place and numbers it by its index in `changes`
+    (`data-c`), which is all its script works from. The style and script
+    are files beside it, compiled in. [DESIGN.md](DESIGN.md) owns its look
+    and its limits;
   - [views.rs](crates/docdif/src/docx/views.rs): the `inspect`, `text`,
     and `revisions` results and every command's `--format text` listing.
 
@@ -100,6 +110,8 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   changed to name Word documents, and the review fixes marked "Not in
   pptdif" (listed in [TODO.md](TODO.md) for the siblings). `xml` keeps
   helpers only pptdif uses, hence its `dead_code` allowance in `lib.rs`.
+  [sha256.rs](crates/docdif/src/sha256.rs) is docdif's own, for the hashes
+  in the report's content security policy.
 - [`crates/docdif-cli`](crates/docdif-cli/src/main.rs) parses arguments
   (clap), runs one command, and writes one stdout document
   ([envelope.rs](crates/docdif-cli/src/envelope.rs)). It will own the one
@@ -138,6 +150,13 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   the revision list.
 - **Symmetry.** `compare(a, b)` and `compare(b, a)` mirror each other:
   ties break by index, never by hash order.
+- **One pairing.** The report draws the comparison's pairing and compares
+  nothing itself. Every listed change is on the page, with a button, and
+  what the page leaves out it names.
+- **The report is inert.** One file, no request to anywhere; document text
+  is escaped wherever it stands and never becomes an id, a style, or
+  script; a content security policy with hashes holds if an escape is
+  missed. `tests/html.rs` checks this of every report it makes.
 - **Confidentiality.** Nothing derived from `fixtures/private/` reaches a
   committed file or check output beyond counts.
 
@@ -173,8 +192,11 @@ Contract version 1, shared in shape with xldif and pptdif:
   `inspect`'s `numbered`; `text`'s `label`, `rowLabels`, and
   `textBoxLabels`; and the warning `numbering_unknown`. Heading paths,
   and so `text --heading`, hold a numbered heading's label.
-- `compare -o FILE` writes the result alone (indented JSON, or the text
-  listing) to the file, and stdout carries the envelope with a summary
+- M4 added, also without one: `--format html` for `compare`. Without `-o`
+  it is `invalid_argument`, as in the siblings. `--limit` does not apply to
+  it, so `listed` then counts every change of the kinds asked for.
+- `compare -o FILE` writes the result alone (indented JSON, the text
+  listing, or the report) to the file, and stdout carries the envelope with a summary
   and the output path as given. The output is never an input, even with
   `--force`.
 - A PDF or HWPX input is `unsupported_format` until its reader exists;

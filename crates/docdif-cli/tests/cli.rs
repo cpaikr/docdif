@@ -732,6 +732,50 @@ fn output_writes_the_result_and_prints_a_summary() {
 }
 
 #[test]
+fn an_html_report_goes_to_a_file_and_the_summary_to_stdout() {
+    let dir = scratch("html");
+    let (base, other) = content_pair(&dir);
+    let env = failure(&docdif(["compare", &base, &other, "--format", "html"]), "compare", 1, "invalid_argument");
+    assert!(env["error"]["hint"].as_str().unwrap().contains("-o report.html"), "{env}");
+
+    let out = dir.join("report.html");
+    let out_arg = out.to_str().unwrap();
+    let args = ["compare", &base, &other, "--format", "html", "-o", out_arg];
+    let env = success(&docdif(args), "compare");
+    let listed = env["result"]["listed"].as_u64().unwrap();
+    assert_eq!((env["result"]["output"].as_str(), listed), (Some(out_arg), 6));
+    assert_eq!(total(&env["result"]["summary"]["changes"]), listed);
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.starts_with("<!doctype html><html lang=\"ko\">") && html.ends_with("</html>\n"));
+    assert!(html.contains("– / 6") && html.contains(">base.docx<") && html.contains(">other.docx<"));
+
+    // An existing file is kept unless --force.
+    failure(&docdif(args), "compare", 1, "output_exists");
+    success(&docdif(args.iter().chain(&["--force"])), "compare");
+
+    // --limit leaves nothing out of a report; --kind does, and it says so.
+    let env = success(&docdif(args.iter().chain(&["--force", "--limit", "1"])), "compare");
+    assert_eq!(env["result"]["listed"], 6);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), html);
+    let env = success(&docdif(args.iter().chain(&["--force", "--kind", "note"])), "compare");
+    assert_eq!(env["result"]["listed"], 1);
+    assert!(std::fs::read_to_string(&out).unwrap().contains("표시하지 않은 차이: "));
+}
+
+#[test]
+fn a_report_of_one_document_shows_its_warnings_and_says_nothing_changed() {
+    let dir = scratch("html_same");
+    let doc = write(&dir, "tracked.docx", &tracked().to_bytes());
+    let out = dir.join("same.html");
+    let env = success(&docdif(["compare", &doc, &doc, "--format", "html", "-o", out.to_str().unwrap()]), "compare");
+    assert_eq!(env["result"]["listed"], 0);
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.contains("차이가 없습니다.") && html.contains("<b>변경 내용 추적</b>"));
+    // Only compare writes a report.
+    failure(&docdif(["text", &doc, "--format", "html"]), "text", 2, "invalid_invocation");
+}
+
+#[test]
 fn output_never_replaces_a_compared_document() {
     let dir = scratch("output_input");
     let (base, other) = revised_pair(&dir);

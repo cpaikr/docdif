@@ -41,7 +41,13 @@ Status:
   Word-saved fixture (`scripts/numbering_parity.py`), which gained a
   numbering document. The private corpus was again not present, so its
   label parity is still to do (TODO.md).
-- Next action: M4, the HTML report.
+- M4 done on 2026-12-14: the HTML report, drawn from the pairing the
+  comparison now keeps, with its design in DESIGN.md. Reports of the
+  synthetic and Word-saved fixtures and of an invented contract of about
+  3,000 paragraphs were driven in headless Edge: stepping, folding,
+  outline, Korean key events, narrow and print layouts. No report of a
+  real document has been looked at (TODO.md).
+- Next action: M5, the agent skill and the release.
 
 ## Decisions
 
@@ -87,7 +93,8 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   paragraph.
 - **`docx::diff`:** block alignment, table and paragraph changes, result
   types, ids, and the `compare` listing.
-- **`docx::html`:** the report's document panes, inside the shared shell.
+- **`docx::html`:** the report. Its shell moves out when a second format
+  needs one.
 - **`docx::views`:** `inspect`, `text`, and `revisions` results.
 
 The CLI owns argument parsing, the envelope, text listings, exit codes,

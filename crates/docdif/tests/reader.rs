@@ -3,7 +3,8 @@
 
 use docdif::ErrorCode;
 use docdif::docx::model::{
-    Block, Document, HeaderType, Image, Location, NoteKind, NoteRef, RevisionKind, Slots, View, all_paragraphs,
+    Block, Document, Emphasis, HeaderType, Image, Location, Look, NoteKind, NoteRef, RevisionKind, Slots, View,
+    all_paragraphs,
 };
 use docdif::docx::read_bytes;
 use docdif_fixtures::{
@@ -950,6 +951,43 @@ fn an_image_part_is_read_only_for_a_picture_kept() {
     // A picture kept still reads its image within the limits.
     let err = read_with(&format!("<w:p>{}</w:p>", picture_run("rIdImg1"))).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArchive);
+}
+
+#[test]
+fn direct_bold_italic_underline_and_indent_are_kept_for_the_report() {
+    let run = |props: &str, text: &str| format!("<w:r><w:rPr>{props}</w:rPr><w:t>{text}</w:t></w:r>");
+    let body = format!(
+        r#"<w:p><w:pPr><w:ind w:left="567"/><w:rPr><w:b/></w:rPr></w:pPr>{}{}{}{}{}</w:p>"#,
+        run("", "가나"),
+        run("<w:b/>", "다"),
+        run("<w:b/>", "라"),
+        run(r#"<w:b w:val="0"/><w:i/><w:u w:val="single"/>"#, "마"),
+        run(r#"<w:u w:val="none"/>"#, "바"),
+    );
+    let doc = read(&RawDocument::new(&body), View::Accept);
+    let p = doc.paragraphs().next().unwrap();
+    assert_eq!(p.indent, 567);
+    let (bold, rest) =
+        (Look { bold: true, ..Look::default() }, Look { italic: true, underline: true, ..Look::default() });
+    assert_eq!(p.emphasis, [Emphasis { range: 6..12, look: bold }, Emphasis { range: 12..15, look: rest }]);
+}
+
+#[test]
+fn an_image_is_kept_only_as_a_raster_type_a_browser_draws() {
+    let part = |bytes: &[u8]| {
+        let body = format!("<w:p>{}</w:p>", picture_run("rIdImg1"));
+        let doc = read(&RawDocument::new(&body).image("document.xml", "rIdImg1", "a.png", bytes), View::Accept);
+        doc.images.values().next().unwrap().clone()
+    };
+    let image = part(&png([1, 2, 3]));
+    let raster = image.raster.unwrap();
+    assert_eq!((raster.media, raster.width, raster.height), ("image/png", 1, 1));
+    assert_eq!(image.data.as_deref(), Some(&png([1, 2, 3])[..]));
+    // The name says PNG; the bytes decide.
+    let svg = part(b"<svg xmlns='http://www.w3.org/2000/svg'/>");
+    assert!(svg.raster.is_none() && svg.data.is_none());
+    let large = part(&[png([1, 2, 3]), vec![0; 2 << 20]].concat());
+    assert!(large.raster.is_some() && large.data.is_none());
 }
 
 #[test]

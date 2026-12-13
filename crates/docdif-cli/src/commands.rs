@@ -4,13 +4,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use docdif::docx::diff::{self, AlignMode, CompareOptions};
+use docdif::docx::html;
 use docdif::docx::model::{Document, View};
 use docdif::docx::views::{self, TextFilter};
 use docdif::format::Format as FileFormat;
 use docdif::{Error, ErrorCode};
 use serde_json::{Value, json};
 
-use crate::cli::{Align, Command, Format, Kind, Revisions};
+use crate::cli::{Align, Command, CompareFormat, Format, Kind, Revisions};
 use crate::envelope::{CONTRACT_VERSION, Failure, Warning};
 
 pub enum Output {
@@ -146,6 +147,11 @@ pub fn run(command: Command) -> Result<Output, Failure> {
             output,
             force,
         } => {
+            if format == CompareFormat::Html && output.is_none() {
+                return Err(Error::new(ErrorCode::InvalidArgument, "--format html needs -o FILE")
+                    .with_hint("for example: docdif compare a.docx b.docx --format html -o report.html")
+                    .into());
+            }
             if let Some(path) = &output {
                 check_output(path, &[&base, &other], force)?;
             }
@@ -162,7 +168,9 @@ pub fn run(command: Command) -> Result<Output, Failure> {
             let (wa, wb) = (wa.into_iter().map(side("base")), wb.into_iter().map(side("other")));
             let options = CompareOptions {
                 kinds: kind.into_iter().map(kind_of).collect(),
-                limit,
+                // The report shows every change: its reader could not tell
+                // that a limit left some out.
+                limit: if format == CompareFormat::Html { 0 } else { limit },
                 all,
                 align: match align {
                     Align::Content => AlignMode::Content,
@@ -194,8 +202,15 @@ pub fn run(command: Command) -> Result<Output, Failure> {
                 r.extend(c);
             }
             let document = match format {
-                Format::Json => Output::Json { result: result.clone(), warnings: warnings.clone() },
-                Format::Text => Output::Text(with_warnings(views::compare_listing(&comparison), &warnings)),
+                CompareFormat::Json => Output::Json { result: result.clone(), warnings: warnings.clone() },
+                CompareFormat::Text => Output::Text(with_warnings(views::compare_listing(&comparison), &warnings)),
+                CompareFormat::Html => {
+                    let shown: Vec<(String, String)> =
+                        warnings.iter().map(|w| (w.code.clone(), w.message.clone())).collect();
+                    let report =
+                        html::Report { base: &file_label(&base), other: &file_label(&other), warnings: &shown };
+                    Output::Text(html::render(&comparison, &a, &b, &report))
+                }
             };
             let Some(path) = output else { return Ok(document) };
             let text = match document {

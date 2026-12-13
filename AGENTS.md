@@ -18,6 +18,7 @@
 - `TODO.md` for open items and facts still to verify.
 - `ARCHITECTURE.md` for boundaries, invariants, and the JSON process
   contract.
+- `DESIGN.md` for how the HTML report looks and what it leaves out.
 - `README.md` for commands and building.
 
 ## Confidentiality

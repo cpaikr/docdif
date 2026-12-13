@@ -11,6 +11,7 @@ pub mod docx;
 mod error;
 pub mod format;
 mod package;
+mod sha256;
 mod textdiff;
 #[allow(dead_code, reason = "kept in step with pptdif, which uses every helper")]
 mod xml;

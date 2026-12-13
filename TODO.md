@@ -5,7 +5,16 @@ holds what is left. Remove an item when it lands.
 
 ## Next
 
-- **M4:** the HTML report (PLAN.md, "HTML report").
+- **M5:** the agent skill, the release workflow, and update checks
+  (PLAN.md).
+- **The report on real documents:** it has been seen only on invented ones.
+  Look at a long contract with large tables and pictures, and at a browser
+  other than Edge.
+- **What the report draws of formatting:** bold, italic, and underline set
+  on runs, and a paragraph's own left indent (by half centimetres). A bold
+  that comes from a style is not drawn, nor are hanging indents, alignment,
+  or lists' indents (a step for each level stands for them).
+- **A content security policy for the siblings:** their reports have none.
 - **Number formats without a label:** `cardinalText`, `ordinalText`,
   `chicago`, the `aiueo` and `iroha` families, `hebrew1` and `hebrew2`,
   the Arabic, Russian, Vietnamese, and Hindi ones, and
@@ -125,6 +134,10 @@ accepted and rejected views checked against Word by
 - Note text follows its mark after a space Word writes (`" Fees exclude
   tax."`). `Footnotes.Add(..., Text=...)` through COM leaves the note
   empty; the script sets the note's range instead.
+- Bold is `w:b` with no value on the run, and as a tracked change its
+  `w:rPrChange` holds the run's old properties. A paragraph's indent is
+  `w:ind w:left`; tracking a deleted paragraph mark, Word writes the list's
+  own indent into the old properties of `w:pPrChange`.
 - Headers and footers: Word writes even-page parts for a section without
   setting `w:evenAndOddHeaders`, and a second section linked to the
   previous names no header or footer. The first-page footer's DATE field
@@ -193,7 +206,9 @@ each held by `crates/docdif/tests/numbering.rs` or the format table in
 - Word shows no label for lists beyond about the 2,046th `w:num` of a
   document. docdif labels them.
 
-Still unverified: which header and footer Word shows in a
+Still unverified: `w:i`, `w:u`, and `w:ind w:start`, which the report's
+italic, underline, and indent read (only bold and `w:left` are in a
+Word-saved file); which header and footer Word shows in a
 section that names none (read as the previous section's, per the
 specification), that first-page parts are in use only with `w:titlePg`
 and even-page ones only with `w:evenAndOddHeaders` (also the

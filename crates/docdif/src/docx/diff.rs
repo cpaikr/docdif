@@ -296,13 +296,78 @@ pub struct Comparison {
     pub blocks: Option<Vec<BlockPair>>,
     /// An alignment ran out of work and settled for less than the best.
     pub fell_back: bool,
+    /// Every pairing made, for the report to draw.
+    #[serde(skip)]
+    pub pairing: Pairing,
+}
+
+/// The pairings behind a comparison, laid out side by side.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pairing {
+    /// The body's blocks, by position in [`Document::body`]. Blank
+    /// paragraphs, which are not compared, are left out.
+    pub body: Vec<Line>,
+    /// The rows of each pair of tables, by the tables' 1-based numbers
+    /// among the body's.
+    pub tables: HashMap<(usize, usize), Vec<Line>>,
+}
+
+/// One line of two sequences side by side: a pair, or what stands on one
+/// side alone. Both sides read downwards in their own order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line {
+    pub base: Option<usize>,
+    pub other: Option<usize>,
+    /// [`Status::Moved`] for each of the two lines of a moved pair, whose
+    /// two sides stand at their own places. For a body block, what the
+    /// comparison says of it ([`Status::Same`] for one only one file has
+    /// that is all computed results); for a table row, a pair is
+    /// [`Status::Same`] whatever its cells hold.
+    pub status: Status,
+    /// A moved item's place on the side this line does not show.
+    pub twin: Option<usize>,
+}
+
+/// Lays out two sequences of `na` and `nb` items side by side: pairs that
+/// kept their order on one line, the rest on their own, in the other side's
+/// order with the base's after the pair before them, as changes are listed.
+fn side_by_side(na: usize, nb: usize, matched: &Matched) -> Vec<Line> {
+    let kept: Vec<(usize, usize)> = matched.pairs.iter().filter(|p| !matched.moved.contains(p)).copied().collect();
+    let anchor = anchors_after(&kept);
+    let (mut to_b, mut to_a) = (vec![None; na], vec![None; nb]);
+    for &(i, j) in &matched.pairs {
+        (to_b[i], to_a[j]) = (Some(j), Some(i));
+    }
+    let in_place = |i: Option<usize>, j: Option<usize>| i.zip(j).is_some_and(|p| !matched.moved.contains(&p));
+    let mut lines: Vec<((usize, usize), Line)> = Vec::new();
+    for (i, &j) in to_b.iter().enumerate().filter(|&(i, &j)| !in_place(Some(i), j)) {
+        let status = if j.is_some() { Status::Moved } else { Status::OnlyBase };
+        lines.push(((anchor(i), i), Line { base: Some(i), other: None, status, twin: j }));
+    }
+    for (j, &i) in to_a.iter().enumerate() {
+        let line = if in_place(i, Some(j)) {
+            Line { base: i, other: Some(j), status: Status::Same, twin: None }
+        } else {
+            let status = if i.is_some() { Status::Moved } else { Status::OnlyOther };
+            Line { base: None, other: Some(j), status, twin: i }
+        };
+        lines.push(((j * 2 + 1, 0), line));
+    }
+    lines.sort_by_key(|(at, _)| *at);
+    lines.into_iter().map(|(_, line)| line).collect()
 }
 
 pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> Comparison {
     let a = Side::new(base);
     let b = Side::new(other);
-    let mut work =
-        Work { fell_back: false, to_mark: Vec::new(), computed: 0, references: Vec::new(), renumbered: HashSet::new() };
+    let mut work = Work {
+        fell_back: false,
+        to_mark: Vec::new(),
+        computed: 0,
+        references: Vec::new(),
+        renumbered: HashSet::new(),
+        tables: HashMap::new(),
+    };
     let matched = match options.align {
         AlignMode::Position => positional(a.blocks.len(), b.blocks.len()),
         AlignMode::Content => {
@@ -381,6 +446,20 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
     for (_, _, status) in &pairs {
         summary.blocks.add(*status);
     }
+    let found: HashMap<(Option<usize>, Option<usize>), Status> = pairs.iter().map(|&(i, j, s)| ((i, j), s)).collect();
+    let mut body = side_by_side(a.blocks.len(), b.blocks.len(), &matched);
+    for line in &mut body {
+        if line.status != Status::Moved {
+            // Only a block that is all computed results was not listed.
+            line.status = found.get(&(line.base, line.other)).copied().unwrap_or(Status::Same);
+        }
+        line.twin = match line.base {
+            Some(_) => line.twin.map(|j| b.blocks[j].at),
+            None => line.twin.map(|i| a.blocks[i].at),
+        };
+        line.base = line.base.map(|i| a.blocks[i].at);
+        line.other = line.other.map(|j| b.blocks[j].at);
+    }
     for c in &changes {
         *summary.changes.entry(c.kind.as_str()).or_default() += 1;
     }
@@ -406,7 +485,15 @@ pub fn compare(base: &Document, other: &Document, options: &CompareOptions) -> C
             *omitted.entry(c.kind.as_str()).or_default() += 1;
         }
     }
-    Comparison { summary, listed: listed.len(), changes: listed, omitted, blocks, fell_back: work.fell_back }
+    Comparison {
+        summary,
+        listed: listed.len(),
+        changes: listed,
+        omitted,
+        blocks,
+        fell_back: work.fell_back,
+        pairing: Pairing { body, tables: work.tables },
+    }
 }
 
 /// Sort positions for base-only blocks: base index `i` goes just after
@@ -441,6 +528,8 @@ struct Work<'d> {
     references: Vec<(Vec<&'d NoteRef>, Vec<&'d NoteRef>)>,
     /// [`renumbered_in_place`], for the body.
     renumbered: HashSet<usize>,
+    /// [`Pairing::tables`].
+    tables: HashMap<(usize, usize), Vec<Line>>,
 }
 
 /// Two numbered paragraphs opposite each other in the body, at one level
@@ -675,6 +764,8 @@ fn texts(c: &Change) -> (&str, &str) {
 /// A compared body block with what locates it.
 struct SideBlock<'d> {
     block: &'d Block,
+    /// Its position in the body.
+    at: usize,
     /// 1-based among the body's paragraphs or tables.
     index: usize,
     /// Shared by the blocks under one heading path, and its texts by every
@@ -736,7 +827,7 @@ impl<'d> Side<'d> {
         let mut path: Vec<(u8, Rc<str>)> = Vec::new();
         let shared = |path: &[(u8, Rc<str>)]| -> Rc<[Rc<str>]> { path.iter().map(|(_, t)| Rc::clone(t)).collect() };
         let mut current = shared(&path);
-        for block in &doc.body {
+        for (at, block) in doc.body.iter().enumerate() {
             match block {
                 Block::Paragraph(p) => {
                     paragraphs += 1;
@@ -746,7 +837,7 @@ impl<'d> Side<'d> {
                         current = shared(&path);
                     }
                     if !p.is_blank() {
-                        blocks.push(SideBlock { block, index: paragraphs, heading: Rc::clone(&current) });
+                        blocks.push(SideBlock { block, at, index: paragraphs, heading: Rc::clone(&current) });
                     } else if let Some(n) = &p.numbering {
                         blanks.push((blocks.len(), n.as_ref()));
                     }
@@ -757,7 +848,7 @@ impl<'d> Side<'d> {
                 }
                 Block::Table(_) => {
                     tables += 1;
-                    blocks.push(SideBlock { block, index: tables, heading: Rc::clone(&current) });
+                    blocks.push(SideBlock { block, at, index: tables, heading: Rc::clone(&current) });
                 }
             }
         }
@@ -1334,6 +1425,7 @@ fn compare_tables<'d>(
         false,
         work,
     );
+    work.tables.insert((ta_index, tb_index), side_by_side(ga.len(), gb.len(), &rows));
     let row_text = |r: &[Option<String>]| r.iter().flatten().cloned().collect::<Vec<_>>().join(" | ");
     let at = |table: usize, row: Option<usize>, column: Option<usize>, text: String| Place {
         table: Some(table),
@@ -2034,6 +2126,7 @@ fn compare_sections(base: &Document, other: &Document, out: &mut Vec<Change>, wo
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::rc::Rc;
 
     use super::{Change, Kind, Place, Side, Status, mark, strip_label};
@@ -2061,6 +2154,7 @@ mod tests {
             unlabelled: Vec::new(),
             comments: 0,
             macros: false,
+            images: BTreeMap::new(),
         };
         let side = Side::new(&doc);
         let heading = |k: usize| &side.blocks[k].heading;

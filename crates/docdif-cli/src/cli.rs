@@ -10,7 +10,9 @@ Typical flow:
   2. docdif compare old.docx new.docx            what changed, paragraphs aligned
   3. docdif compare old.docx new.docx --kind text --format text
   4. docdif text new.docx --heading Fees --format text
-  5. docdif revisions new.docx                   the file's own tracked changes
+  5. docdif compare old.docx new.docx --format html -o report.html
+                                                 side by side, for people
+  6. docdif revisions new.docx                   the file's own tracked changes
 
 Output:
   Commands print one JSON object to stdout: {ok, command, result, warnings,
@@ -51,6 +53,15 @@ pub struct Cli {
 pub enum Format {
     Json,
     Text,
+}
+
+/// What `compare` can print or write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompareFormat {
+    Json,
+    Text,
+    /// A side-by-side report for people, written to the file `-o` names.
+    Html,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -182,6 +193,15 @@ Examples:
   docdif compare v1.docx v2.docx --kind text --format text
   docdif compare v1.docx v2.docx --revisions reject
   docdif compare draft.docx draft.docx --base-revisions reject
+  docdif compare v1.docx v2.docx --format html -o report.html
+
+The HTML report:
+  One file for a browser, fetching nothing: both documents side by side as
+  running text, every change marked, with a stepper (keys N and P) and an
+  outline. It needs -o. It shows every change whatever --limit says, since
+  its reader could not tell that some are missing; with --kind it says how
+  many changes of other kinds it leaves unmarked. It holds the documents'
+  text and changed pictures: treat it as confidential as they are.
 
 Reading the result:
   Each change has a stable id, a kind, a status (changed, onlyBase,
@@ -215,7 +235,8 @@ Reading the result:
         /// Only these kinds of change.
         #[arg(long, value_enum, value_delimiter = ',')]
         kind: Vec<Kind>,
-        /// The most changes to list; 0 lists every change.
+        /// The most changes to list; 0 lists every change. An HTML report
+        /// always shows every change.
         #[arg(long, default_value_t = 500)]
         limit: usize,
         /// Also list every block pair, unchanged ones included.
@@ -233,10 +254,11 @@ Reading the result:
         /// How blocks are paired.
         #[arg(long, value_enum, default_value_t = Align::Content)]
         align: Align,
-        /// JSON envelope, or a compact text listing.
-        #[arg(long, value_enum, default_value_t = Format::Json)]
-        format: Format,
-        /// Write the result here; stdout then carries a summary envelope.
+        /// JSON envelope, a compact text listing, or an HTML report (needs -o).
+        #[arg(long, value_enum, default_value_t = CompareFormat::Json)]
+        format: CompareFormat,
+        /// Write the result here (required for html); stdout then carries a
+        /// summary envelope.
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
         /// Replace an existing output file (never a compared document).

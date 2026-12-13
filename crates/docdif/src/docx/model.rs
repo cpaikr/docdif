@@ -2,6 +2,7 @@
 //! tracked changes.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
@@ -62,6 +63,9 @@ pub struct Document {
     pub comments: usize,
     /// Macro-enabled (`.docm`); the macros themselves are not read.
     pub macros: bool,
+    /// What the report shows of each embedded picture, by the hash in
+    /// [`Image::Embedded`].
+    pub images: BTreeMap<u64, ImagePart>,
 }
 
 /// A header, footer, or other run of blocks outside the body.
@@ -229,6 +233,31 @@ pub struct Paragraph {
     pub pictures: Vec<Image>,
     /// Text boxes anchored here, in order.
     pub text_boxes: Vec<TextBox>,
+    /// Where the text is bold, italic, or underlined, in order and apart.
+    /// Only for the report; not compared.
+    pub emphasis: Vec<Emphasis>,
+    /// The paragraph's own left indent (`w:ind`) in twentieths of a point;
+    /// 0 when it sets none, though its style or list level may. Only for
+    /// the report; not compared.
+    pub indent: i32,
+}
+
+/// Formatting written directly on runs (`w:b`, `w:i`, `w:u`); what a style
+/// gives is not read. Adjacent runs of one look are one range, so there are
+/// never more ranges than runs, which the reader's record limit bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Emphasis {
+    /// Bytes of the paragraph's text.
+    pub range: Range<usize>,
+    pub look: Look,
+}
+
+/// Bold, italic, and underline together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Look {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
 }
 
 /// A paragraph's place in a list.
@@ -355,6 +384,80 @@ impl Image {
     }
 }
 
+/// An embedded picture's image part, as the report describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePart {
+    /// The part's size in bytes.
+    pub bytes: usize,
+    /// What its first bytes say it is, and its size in pixels: `None` for
+    /// anything but a PNG, JPEG, or GIF.
+    pub raster: Option<Raster>,
+    /// The bytes, when they are a raster image small enough to embed in a
+    /// report (see [`ImagePart::new`]).
+    pub data: Option<Arc<[u8]>>,
+}
+
+/// A raster image type every browser draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Raster {
+    /// The media type: `image/png`, `image/jpeg`, or `image/gif`.
+    pub media: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImagePart {
+    /// The largest image kept whole, in bytes and in pixels: a small file
+    /// can unpack to an enormous picture.
+    const MAX_BYTES: usize = 1 << 20;
+    const MAX_PIXELS: u64 = 40_000_000;
+
+    /// `room` is how many more bytes of images the document may keep; an
+    /// image kept is taken off it.
+    pub(super) fn new(bytes: &[u8], room: &mut usize) -> Self {
+        let raster = Raster::of(bytes);
+        let drawable = raster.is_some_and(|r| u64::from(r.width) * u64::from(r.height) <= Self::MAX_PIXELS);
+        let data = (drawable && bytes.len() <= Self::MAX_BYTES.min(*room)).then(|| {
+            *room -= bytes.len();
+            Arc::from(bytes)
+        });
+        ImagePart { bytes: bytes.len(), raster, data }
+    }
+}
+
+impl Raster {
+    /// By content, never by the part's name or declared type.
+    fn of(b: &[u8]) -> Option<Self> {
+        let be16 = |at: usize| b.get(at..at + 2).map(|x| u32::from(u16::from_be_bytes([x[0], x[1]])));
+        let be32 = |at: usize| b.get(at..at + 4).map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]));
+        let le16 = |at: usize| b.get(at..at + 2).map(|x| u32::from(u16::from_le_bytes([x[0], x[1]])));
+        if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(Raster { media: "image/png", width: be32(16)?, height: be32(20)? });
+        }
+        if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+            return Some(Raster { media: "image/gif", width: le16(6)?, height: le16(8)? });
+        }
+        if !b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            return None;
+        }
+        // A JPEG's size is in its frame header (SOF0 to SOF15, but for the
+        // DHT, JPG, and DAC markers among them), after other segments.
+        let mut at = 2;
+        loop {
+            if b.get(at) != Some(&0xFF) {
+                return None;
+            }
+            match *b.get(at + 1)? {
+                0xFF => at += 1,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                    return Some(Raster { media: "image/jpeg", width: be16(at + 7)?, height: be16(at + 5)? });
+                }
+                _ => at += 2 + be16(at + 2)? as usize,
+            }
+        }
+    }
+}
+
 /// A text box (`w:txbxContent`): blocks of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TextBox {
@@ -450,6 +553,9 @@ impl Paragraph {
         self.notes.extend(later.notes);
         self.pictures.extend(later.pictures);
         self.text_boxes.extend(later.text_boxes);
+        for e in later.emphasis {
+            self.emphasize(e.range.start + shift..e.range.end + shift, e.look);
+        }
         Paragraph {
             style: later.style,
             outline: later.outline,
@@ -461,6 +567,19 @@ impl Paragraph {
             notes: self.notes,
             pictures: self.pictures,
             text_boxes: self.text_boxes,
+            emphasis: self.emphasis,
+            indent: later.indent,
+        }
+    }
+
+    /// Records the look of the text just added at `range`.
+    pub(super) fn emphasize(&mut self, range: Range<usize>, look: Look) {
+        if range.is_empty() || look == Look::default() {
+            return;
+        }
+        match self.emphasis.last_mut() {
+            Some(e) if e.range.end == range.start && e.look == look => e.range.end = range.end,
+            _ => self.emphasis.push(Emphasis { range, look }),
         }
     }
 }

@@ -57,8 +57,9 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use super::model::{
-    Block, Cell, Document, Field, HeaderType, Image, Location, Note, NoteKind, NoteRef, NumberingProperties, Paragraph,
-    Revision, RevisionKind, Row, Section, Story, Style, Table, TextBox, View, all_paragraphs,
+    self, Block, Cell, Document, Field, HeaderType, Image, ImagePart, Location, Note, NoteKind, NoteRef,
+    NumberingProperties, Paragraph, Revision, RevisionKind, Row, Section, Story, Style, Table, TextBox, View,
+    all_paragraphs,
 };
 use super::numbering::Definitions;
 use crate::align::fnv;
@@ -72,6 +73,9 @@ const MAIN_TYPES: [&str; 4] = [
     "application/vnd.ms-word.document.macroEnabled.main+xml",
     "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
 ];
+
+/// The bytes of images a document keeps for the report, in all.
+const MAX_IMAGE_BYTES: usize = 16 << 20;
 
 /// Reads a package member's bytes by name: `None` when the package holds
 /// no such member.
@@ -240,6 +244,7 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
     ];
     not_compared.retain(|(_, n)| *n > 0);
     let revisions = std::mem::take(&mut reader.revisions);
+    let images = std::mem::take(&mut reader.image_parts);
     // The reader borrows the styles, which the document takes.
     drop(reader);
     let mut doc = Document {
@@ -257,6 +262,7 @@ fn read_package<R: Read + Seek>(mut pkg: Package<R>, view: View, limits: &Limits
         unlabelled: Vec::new(),
         comments,
         macros,
+        images,
     };
     doc.unlabelled = definitions.number(&mut doc)?;
     Ok(doc)
@@ -497,13 +503,15 @@ struct Mark {
     section: Option<RawSection>,
 }
 
-/// What a run's or paragraph mark's own properties say of hidden text.
+/// What a run's or paragraph mark's own properties say of hidden text, and
+/// of the formatting the report draws.
 #[derive(Default, Clone, Copy)]
 struct Look {
     /// `w:vanish`.
     direct: Option<bool>,
     /// That of its character style (`w:rStyle`).
     character: Option<bool>,
+    drawn: model::Look,
 }
 
 /// The properties of a paragraph docdif reads (`w:pPr`), its own only.
@@ -514,6 +522,8 @@ struct Properties {
     #[allow(clippy::option_option, reason = "unset, set to body text, or set to a level")]
     outline: Option<Option<u8>>,
     numbering: NumberingProperties,
+    /// `w:ind`'s left (or start) indent, in twentieths of a point.
+    indent: i32,
 }
 
 impl Properties {
@@ -523,6 +533,10 @@ impl Properties {
             "pStyle" if depth == 1 => self.style = e.attr("val").map(str::to_owned),
             "outlineLvl" if depth == 1 => self.outline = Some(outline_level(e)),
             "numId" | "ilvl" if depth == 2 => self.numbering.read(e),
+            "ind" if depth == 1 => {
+                let left = e.attr("left").or_else(|| e.attr("start"));
+                self.indent = left.and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
             _ => {}
         }
     }
@@ -723,6 +737,10 @@ struct Reader<'s> {
     /// Image parts read, by target: a hash of their bytes, `None` when the
     /// package does not hold one.
     hashes: HashMap<String, Option<u64>>,
+    /// The image parts read, by that hash, and how many more bytes of them
+    /// may be kept.
+    image_parts: BTreeMap<u64, ImagePart>,
+    image_room: usize,
     /// Reads a package member's bytes.
     load: Load<'s>,
     /// Sections read as written, all changes shown, for revision
@@ -850,6 +868,8 @@ impl<'s> Reader<'s> {
             unterminated: HashMap::new(),
             images: HashMap::new(),
             hashes: HashMap::new(),
+            image_parts: BTreeMap::new(),
+            image_room: MAX_IMAGE_BYTES,
             load,
             written_sections: 0,
             final_section: false,
@@ -1237,11 +1257,14 @@ impl<'s> Reader<'s> {
         }
     }
 
-    /// Reads what one of a run's properties says of hidden text.
+    /// Reads what one of a run's properties says of hidden text and look.
     fn look(&self, e: &Element, look: &mut Look) {
         match e.name.as_str() {
             "vanish" => look.direct = Some(is_on(e)),
             "rStyle" => look.character = e.attr("val").and_then(|id| self.styles.character.get(id).copied().flatten()),
+            "b" => look.drawn.bold = is_on(e),
+            "i" => look.drawn.italic = is_on(e),
+            "u" => look.drawn.underline = e.attr("val").is_some_and(|v| v != "none"),
             _ => {}
         }
     }
@@ -1269,16 +1292,22 @@ impl<'s> Reader<'s> {
     }
 
     /// Counts formatting revisions inside the element just started. Returns
-    /// what the properties say of hidden text.
+    /// what the properties say of hidden text, and the look the text has in
+    /// this view: rejecting a formatting change brings back the old one.
     fn scan_format_changes(&mut self, p: &mut Parser<'_>) -> Result<Look, Error> {
         let mut depth = 1usize;
         let mut look = Look::default();
+        let mut before = None;
         loop {
             match p.next()? {
                 Event::Start(e) => {
                     if is_format_change(&e.name) {
                         self.revision(RevisionKind::Format, &e, String::new())?;
-                        p.skip_element()?;
+                        if e.name == "rPrChange" && self.view == View::Reject {
+                            before = Some(self.old_look(p)?.drawn);
+                        } else {
+                            p.skip_element()?;
+                        }
                     } else {
                         depth += 1;
                         self.look(&e, &mut look);
@@ -1287,6 +1316,7 @@ impl<'s> Reader<'s> {
                 Event::End(_) => {
                     depth -= 1;
                     if depth == 0 {
+                        look.drawn = before.unwrap_or(look.drawn);
                         return Ok(look);
                     }
                 }
@@ -1294,6 +1324,24 @@ impl<'s> Reader<'s> {
                 Event::Eof => return Err(ends_early()),
             }
         }
+    }
+
+    /// The look a `w:rPrChange` (just started) says text had.
+    fn old_look(&self, p: &mut Parser<'_>) -> Result<Look, Error> {
+        let mut look = Look::default();
+        let mut depth = 1usize;
+        while depth > 0 {
+            match p.next()? {
+                Event::Start(e) => {
+                    self.look(&e, &mut look);
+                    depth += 1;
+                }
+                Event::End(_) => depth -= 1,
+                Event::Text(_) => {}
+                Event::Eof => return Err(ends_early()),
+            }
+        }
+        Ok(look)
     }
 
     fn paragraph(&mut self, p: &mut Parser<'_>) -> Result<Raw, Error> {
@@ -1324,6 +1372,7 @@ impl<'s> Reader<'s> {
         self.hidden = hidden_around;
         self.paragraph_hidden = paragraph_around;
         paragraph.style = own.style;
+        paragraph.indent = own.indent;
         paragraph.outline = own.outline.unwrap_or_else(|| self.style_outline(paragraph.style.as_deref()));
         if !all_hidden {
             let inherited = self.style_of(paragraph.style.as_deref()).and_then(|id| self.style_numbers.get(id));
@@ -1446,6 +1495,7 @@ impl<'s> Reader<'s> {
                 if self.is_hidden(look) {
                     self.hidden += para.text.len() - start;
                 }
+                para.emphasize(start..para.text.len(), look.drawn);
             }
             name if container_kind(name).is_some() => {
                 let kind = container_kind(name).expect("checked");
@@ -1796,7 +1846,12 @@ impl<'s> Reader<'s> {
             hash
         } else {
             let target = target.clone();
-            let hash = (self.load)(&target)?.map(|bytes| fnv(&[&bytes]));
+            let hash = (self.load)(&target)?.map(|bytes| {
+                let hash = fnv(&[&bytes]);
+                let room = &mut self.image_room;
+                self.image_parts.entry(hash).or_insert_with(|| ImagePart::new(&bytes, room));
+                hash
+            });
             self.hashes.insert(target, hash);
             hash
         };

@@ -312,6 +312,7 @@ fn many_sections_inheriting_one_header_compare_in_linear_time() {
         unlabelled: Vec::new(),
         comments: 0,
         macros: false,
+        images: std::collections::BTreeMap::default(),
     };
     // Each section looking back for its header, or each pairing reading
     // the header's text again, would take minutes.

@@ -1,0 +1,1603 @@
+//! The HTML report: one self-contained file with the two documents side by
+//! side as running text, base left and other right. DESIGN.md says how it
+//! looks; this module says what it holds.
+//!
+//! - **One pairing.** The report draws [`Comparison::pairing`] and
+//!   [`Comparison::changes`]; it pairs and compares nothing itself, so it
+//!   cannot disagree with the JSON. A change is found on the page by where
+//!   its [`Place`] says it is.
+//! - **Every change is reachable.** A change is a number, its index in
+//!   `changes`. Each element it touches lists it in `data-c`, and the
+//!   gutter between the columns holds a button for it.
+//! - **Nothing is left out silently.** Changes a filter dropped, text left
+//!   out for size, and what the report never draws are named on the page.
+//! - **Safety.** Document text is only ever element text or a quoted
+//!   attribute, through [`esc`]; element ids and the script's data are
+//!   numbers and this module's own words. The page's policy allows its one
+//!   style and one script by hash and images from `data:`, and nothing
+//!   else, so it fetches nothing and no text in it can run.
+
+use std::borrow::Cow;
+use std::cell::Cell as Counter;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use super::diff::{Change, Comparison, Kind, Line, Place, Status};
+use super::model::{
+    Block, Cell, Document, HeaderType, Image, Look, NoteKind, Numbering, Paragraph, Section, Start, Table, View,
+    all_paragraphs, cell_paragraphs, is_private,
+};
+use crate::sha256::sha256;
+
+/// What the report shows besides the comparison.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Report<'a> {
+    /// The two files' names.
+    pub base: &'a str,
+    pub other: &'a str,
+    /// The comparison's warnings, as `(code, message)`: a reader of the
+    /// report has no envelope to find them in.
+    pub warnings: &'a [(String, String)],
+}
+
+/// The report as one HTML document.
+pub fn render(comparison: &Comparison, base: &Document, other: &Document, report: &Report<'_>) -> String {
+    render_within(comparison, base, other, report, Caps::default())
+}
+
+/// What bounds the size of a report. Changes are never left out, only
+/// unchanged text around them and pictures' data, and the page says so.
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    /// Once the page holds this many bytes, folded runs of unchanged blocks
+    /// are counted instead of drawn.
+    page: usize,
+    /// A table of more rows than this is drawn without its unchanged rows,
+    /// but for its first and those next to a change.
+    rows: usize,
+    /// The rows drawn of a table only one file has.
+    lone_rows: usize,
+    /// All embedded pictures, in bytes before encoding.
+    pictures: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps { page: 48 << 20, rows: 200, lone_rows: 1000, pictures: 8 << 20 }
+    }
+}
+
+/// Unchanged blocks, or rows of a long table, kept next to a change.
+const CONTEXT: usize = 2;
+/// The fewest unchanged blocks folded together.
+const MIN_FOLD: usize = 4;
+/// The rows always drawn at the start of a long table, for its header.
+const HEAD_ROWS: usize = 3;
+/// A table's changes have a button each in the gutter up to this many, and
+/// one for all of them beyond.
+const TABLE_TAGS: usize = 3;
+/// As `diff` lays a table out.
+const MAX_SPAN: usize = 63;
+
+const STYLE: &str = include_str!("html/report.css");
+const SCRIPT: &str = include_str!("html/report.js");
+
+// ---------------------------------------------------------------------------
+// Text
+
+/// Escapes text for an element or a quoted attribute. Controls but tab and
+/// newline have no business on a page and are dropped.
+fn esc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    push_escaped(&mut out, text);
+    out
+}
+
+fn push_escaped(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+}
+
+/// The first `max` characters of a text, for a label.
+fn short(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// Standard base64, for `data:` URIs and the policy's hashes.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0, |n, b| n << 8 | usize::from(*b)) << (8 * (3 - chunk.len()));
+        for k in 0..4 {
+            out.push(if k > chunk.len() { '=' } else { char::from(ABC[n >> (18 - 6 * k) & 63]) });
+        }
+    }
+    out
+}
+
+/// Whether `at` is inside one of `ranges` (in order and apart), with `next`
+/// the first range not yet passed; `at` only grows between calls.
+fn inside<T: PartialOrd + Copy>(ranges: &[(T, T)], next: &mut usize, at: T) -> bool {
+    while ranges.get(*next).is_some_and(|r| r.1 <= at) {
+        *next += 1;
+    }
+    ranges.get(*next).is_some_and(|r| r.0 <= at)
+}
+
+/// A paragraph's text with its own formatting, its computed results, and
+/// the changed words: `marks` are UTF-16 ranges of a text in which this
+/// paragraph starts at `from`, and `tag` the element marking them (`del` or
+/// `ins`). The mark is the outermost element, so one changed phrase is one
+/// element however it is formatted.
+fn push_text(out: &mut String, p: &Paragraph, marks: &[(u32, u32)], from: u32, tag: &str) {
+    let computed: Vec<(usize, usize)> = p.computed.iter().map(|r| (r.start, r.end)).collect();
+    let emphasis: Vec<(usize, usize)> = p.emphasis.iter().map(|e| (e.range.start, e.range.end)).collect();
+    let (mut mark, mut auto, mut look) = (marks.partition_point(|m| m.1 <= from), 0, 0);
+    let mut unit = from;
+    // The state of the open run: marked, computed, and the look.
+    let mut open = None;
+    let close = |out: &mut String, (_, auto, look): (bool, bool, Look)| {
+        for (on, end) in [(look.underline, "</u>"), (look.italic, "</i>"), (look.bold, "</b>"), (auto, "</span>")] {
+            if on {
+                out.push_str(end);
+            }
+        }
+    };
+    let mut start = 0;
+    for (at, c) in p.text.char_indices() {
+        let drawn = if inside(&emphasis, &mut look, at) { p.emphasis[look].look } else { Look::default() };
+        let state = (inside(marks, &mut mark, unit), inside(&computed, &mut auto, at), drawn);
+        if open != Some(state) {
+            push_escaped(out, &p.text[start..at]);
+            start = at;
+            let was = open.is_some_and(|o| o.0);
+            if let Some(o) = open {
+                close(out, o);
+            }
+            if was && !state.0 {
+                let _ = write!(out, "</{tag}>");
+            } else if state.0 && !was {
+                let _ = write!(out, "<{tag}>");
+            }
+            if state.1 {
+                out.push_str(r#"<span class="f" title="Word가 자동으로 계산한 값">"#);
+            }
+            for (on, begin) in [(drawn.bold, "<b>"), (drawn.italic, "<i>"), (drawn.underline, "<u>")] {
+                if on {
+                    out.push_str(begin);
+                }
+            }
+            open = Some(state);
+        }
+        unit += c.len_utf16() as u32;
+    }
+    push_escaped(out, &p.text[start..]);
+    if let Some(o) = open {
+        close(out, o);
+        if o.0 {
+            let _ = write!(out, "</{tag}>");
+        }
+    }
+}
+
+fn units(text: &str) -> u32 {
+    text.chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+/// A paragraph's numbering in words: what [`Numbering::describe`] says.
+fn describe_numbering(n: &Numbering) -> String {
+    let format: String = n
+        .format
+        .chars()
+        .map(|c| if is_private(c) { format!("U+{:04X}", u32::from(c)) } else { c.to_string() })
+        .collect();
+    let mut out = format!(
+        "{} · {}수준 · {format}",
+        if n.label.is_empty() { "표시 없음" } else { &n.label },
+        u16::from(n.level) + 1
+    );
+    match n.rules.last().and_then(|r| r.restart) {
+        Some(0) => out.push_str(" · 다시 시작하지 않음"),
+        Some(level) => {
+            let _ = write!(out, " · {level}수준 다음에 다시 시작");
+        }
+        None => {}
+    }
+    match n.start {
+        Some(Start { at, list: true }) => {
+            let _ = write!(out, " · 목록을 {at}부터 시작");
+        }
+        Some(Start { at, list: false }) if at != 1 => {
+            let _ = write!(out, " · {at}부터 시작");
+        }
+        _ => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Places
+
+const BASE: usize = 0;
+const OTHER: usize = 1;
+
+/// What a change sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    /// A body paragraph or table, by its 1-based number.
+    Paragraph(usize),
+    Table(usize),
+    Note(NoteKind, usize),
+    Header {
+        footer: bool,
+        section: usize,
+        slot: HeaderType,
+    },
+    Section(usize),
+}
+
+impl Part {
+    const fn in_body(self) -> bool {
+        matches!(self, Part::Paragraph(_) | Part::Table(_))
+    }
+}
+
+/// Where on one side a change is: its part, the table row, column, or cell,
+/// and the text box or picture there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Spot {
+    part: Part,
+    row: Option<usize>,
+    column: Option<usize>,
+    textbox: Option<usize>,
+    picture: Option<usize>,
+}
+
+impl Spot {
+    const fn of(part: Part) -> Self {
+        Spot { part, row: None, column: None, textbox: None, picture: None }
+    }
+
+    /// A change's place. Ids name the part first (`body`, `note`, `header`,
+    /// `footer`, `section`), which tells a picture in a header from one in
+    /// a footer.
+    fn at(id: &str, p: &Place) -> Option<Self> {
+        let here = |part| Some(Spot { textbox: p.textbox, picture: p.picture, ..Spot::of(part) });
+        match id.split(':').next()? {
+            "note" => here(match (p.footnote, p.endnote) {
+                (Some(n), _) => Part::Note(NoteKind::Footnote, n),
+                (None, n) => Part::Note(NoteKind::Endnote, n?),
+            }),
+            part @ ("header" | "footer") => {
+                let slot = HeaderType::ALL.into_iter().find(|s| Some(s.as_str()) == p.slot)?;
+                here(Part::Header { footer: part == "footer", section: p.section?, slot })
+            }
+            "section" => here(Part::Section(p.section?)),
+            _ => match (p.paragraph, p.table) {
+                (Some(n), _) => here(Part::Paragraph(n)),
+                (None, n) => here(Part::Table(n?)).map(|s| Spot { row: p.row, column: p.column, ..s }),
+            },
+        }
+    }
+
+    /// The part one side of an id names outside the body, such as `f1`,
+    /// `s1.default`, or `s2`.
+    fn named(part: &str, name: &str) -> Option<Part> {
+        let number = |s: &str| s.parse::<usize>().ok();
+        Some(match part {
+            "note" => match name.split_at_checked(1)? {
+                ("f", n) => Part::Note(NoteKind::Footnote, number(n)?),
+                (_, n) => Part::Note(NoteKind::Endnote, number(n)?),
+            },
+            "header" | "footer" => {
+                let (section, slot) = name.strip_prefix('s')?.split_once('.')?;
+                let slot = HeaderType::ALL.into_iter().find(|s| s.as_str() == slot)?;
+                Part::Header { footer: part == "footer", section: number(section)?, slot }
+            }
+            _ => Part::Section(number(name.strip_prefix('s')?)?),
+        })
+    }
+}
+
+/// A status as a class name; `None` for no difference.
+const fn status_class(status: Status) -> &'static str {
+    match status {
+        Status::Same => "",
+        Status::Changed => "chg",
+        Status::OnlyBase => "del",
+        Status::OnlyOther => "ins",
+        Status::Moved => "mov",
+    }
+}
+
+const fn status_word(status: Status) -> &'static str {
+    match status {
+        Status::Same => "같음",
+        Status::Changed => "변경",
+        Status::OnlyBase => "삭제",
+        Status::OnlyOther => "추가",
+        Status::Moved => "이동",
+    }
+}
+
+const fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Paragraph => "문단",
+        Kind::Text => "문구",
+        Kind::Table => "표",
+        Kind::Note => "각주·미주",
+        Kind::Header => "머리글",
+        Kind::Footer => "바닥글",
+        Kind::Picture => "그림",
+        Kind::Textbox => "글상자",
+        Kind::Section => "쪽 설정",
+        Kind::Numbering => "번호",
+    }
+}
+
+/// What a change is, in a word or two, and where in its block: only this
+/// module's words and numbers, since the script carries them in an
+/// attribute.
+fn label(c: &Change) -> (String, String) {
+    let place = c.other.as_ref().or(c.base.as_ref());
+    let cell = place.map_or((None, None), |p| (p.row, p.column));
+    let at = match cell {
+        (Some(r), Some(k)) => format!("{r}행 {k}열"),
+        (Some(r), None) => format!("{r}행"),
+        (None, Some(k)) => format!("{k}열"),
+        (None, None) => String::new(),
+    };
+    let what = match (c.kind, cell) {
+        (Kind::Text, _) => "문구".to_owned(),
+        (Kind::Numbering, _) => "번호".to_owned(),
+        (Kind::Section, _) => "쪽 설정".to_owned(),
+        (Kind::Paragraph, _) => status_word(c.status).to_owned(),
+        (Kind::Table, (Some(_), Some(_))) => "셀".to_owned(),
+        (Kind::Table, (Some(_), None)) => format!("행 {}", status_word(c.status)),
+        (Kind::Table, (None, Some(_))) => format!("열 {}", status_word(c.status)),
+        (Kind::Note, _) => {
+            let footnote = place.is_some_and(|p| p.footnote.is_some());
+            format!("{} {}", if footnote { "각주" } else { "미주" }, status_word(c.status))
+        }
+        (kind, _) => format!("{} {}", kind_word(kind), status_word(c.status)),
+    };
+    (what, at)
+}
+
+// ---------------------------------------------------------------------------
+// The page
+
+/// One document with the changes on it.
+struct Side<'a> {
+    doc: &'a Document,
+    /// The changes at each place, by number.
+    found: HashMap<Spot, Vec<usize>>,
+    /// The changes anywhere in a body block.
+    by_block: HashMap<Part, Vec<usize>>,
+    /// What each body block is, by position.
+    parts: Vec<Part>,
+    /// Table rows with a change in or on them, as `(table, row)`.
+    rows: HashSet<(usize, usize)>,
+    /// Each note's 1-based number by its kind and id.
+    notes: HashMap<(NoteKind, &'a str), usize>,
+}
+
+impl<'a> Side<'a> {
+    fn new(doc: &'a Document, changes: &[Change], side: usize) -> Self {
+        let (mut paragraphs, mut tables) = (0, 0);
+        let parts = doc.body.iter().map(|b| match b {
+            Block::Paragraph(_) => {
+                paragraphs += 1;
+                Part::Paragraph(paragraphs)
+            }
+            Block::Table(_) => {
+                tables += 1;
+                Part::Table(tables)
+            }
+        });
+        let parts = parts.collect();
+        let mut notes = HashMap::new();
+        for (kind, list) in [(NoteKind::Footnote, &doc.footnotes), (NoteKind::Endnote, &doc.endnotes)] {
+            for (k, note) in list.iter().enumerate() {
+                notes.entry((kind, note.id.as_str())).or_insert(k + 1);
+            }
+        }
+        let mut out = Side { doc, found: HashMap::new(), by_block: HashMap::new(), parts, rows: HashSet::new(), notes };
+        for (n, c) in changes.iter().enumerate() {
+            let place = if side == BASE { &c.base } else { &c.other };
+            let Some(spot) = place.as_ref().and_then(|p| Spot::at(&c.id, p)) else { continue };
+            out.found.entry(spot).or_default().push(n);
+            if spot.part.in_body() {
+                out.by_block.entry(spot.part).or_default().push(n);
+            }
+            if let (Part::Table(t), Some(r)) = (spot.part, spot.row) {
+                out.rows.insert((t, r));
+            }
+        }
+        out
+    }
+
+    fn at(&self, spot: Spot) -> &[usize] {
+        self.found.get(&spot).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Where drawing has got to in a paragraph, cell, or unit (a note, header,
+/// footer, or text box): the changed words are ranges of all its text, and
+/// its pictures and text boxes are numbered through it.
+struct Flow<'a> {
+    side: usize,
+    spot: Spot,
+    /// A unit's text is its paragraphs with text, text boxes included; a
+    /// cell's is all its paragraphs without them.
+    unit: bool,
+    marks: &'a [(u32, u32)],
+    /// All of the text is marked: it changed and shares too little with the
+    /// other side's to mark words.
+    whole: bool,
+    /// How far into the text, in UTF-16 units.
+    at: u32,
+    pictures: usize,
+    boxes: usize,
+}
+
+impl Flow<'_> {
+    fn counts(&self, p: &Paragraph) -> bool {
+        !self.unit || !p.text.trim().is_empty()
+    }
+
+    /// Moves past a cell that is not drawn (merged into the one above).
+    fn skip(&mut self, cell: &Cell) {
+        let paragraphs = if self.unit { all_paragraphs(&cell.blocks) } else { cell_paragraphs(&cell.blocks) };
+        for p in paragraphs {
+            if self.counts(p) {
+                self.at += units(&p.text) + 1;
+            }
+            self.pictures += p.pictures.len();
+            self.boxes += p.text_boxes.len();
+        }
+    }
+}
+
+/// A line of a table as one side draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Drawn {
+    Row(usize),
+    /// The other side has a row here.
+    Gap,
+    /// Unchanged rows left out of a long table.
+    Left(Range<usize>),
+}
+
+/// A note, header, footer, or section with changes: its numbers, and what
+/// it is on each side.
+struct Unit {
+    sides: [Option<Part>; 2],
+    changes: Vec<usize>,
+}
+
+/// What a line of the body is to the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// Nothing to see: the same, or different only in what Word computes.
+    Same,
+    Changed,
+    /// Different in a way the comparison's filter left out.
+    Filtered,
+}
+
+struct Page<'a> {
+    changes: &'a [Change],
+    tables: &'a HashMap<(usize, usize), Vec<Line>>,
+    sides: [Side<'a>; 2],
+    /// The page's unit, by its place, for links to notes.
+    unit_at: HashMap<(usize, Part), usize>,
+    caps: Caps,
+    /// What embedded pictures have left.
+    room: Counter<usize>,
+    /// Text was left out for size.
+    trimmed: Counter<bool>,
+}
+
+impl<'a> Page<'a> {
+    /// The class and numbers of an element the changes `list` sit on.
+    fn target(&self, class: &str, list: &[usize]) -> String {
+        if list.is_empty() {
+            return format!(r#" class="{class}""#);
+        }
+        // A block added, removed, or moved says so over a change in it.
+        let status = list.iter().map(|&n| self.changes[n].status).find(|s| *s != Status::Changed);
+        let numbers: Vec<String> = list.iter().map(usize::to_string).collect();
+        format!(
+            r#" class="{class} d {}" data-c="{}""#,
+            status_class(status.unwrap_or(Status::Changed)),
+            numbers.join(" ")
+        )
+    }
+
+    /// Drawing at `spot` from the start, with the words its change marks.
+    fn flow(&self, side: usize, spot: Spot, unit: bool) -> Flow<'a> {
+        let worded = |c: &&Change| {
+            c.status == Status::Changed && !matches!(c.kind, Kind::Numbering | Kind::Picture | Kind::Section)
+        };
+        let change = self.sides[side].at(spot).iter().map(|&n| &self.changes[n]).find(worded);
+        let marks = change.and_then(|c| c.marks.as_ref());
+        Flow {
+            side,
+            spot,
+            unit,
+            marks: marks.map_or(&[], |m| if side == BASE { &m.base } else { &m.other }),
+            whole: change.is_some() && marks.is_none(),
+            at: 0,
+            pictures: 0,
+            boxes: 0,
+        }
+    }
+
+    /// A paragraph, with the pictures and text boxes that hang off it.
+    /// `twin` is the paragraph opposite it in the body.
+    fn paragraph(&self, out: &mut String, p: &Paragraph, flow: &mut Flow<'a>, twin: Option<&Paragraph>) {
+        let mut class = String::from("p");
+        if let Some(level) = p.outline {
+            let _ = write!(class, " h h{}", level.min(4) + 1);
+        }
+        // The paragraph's own indent by half centimetres (284 twentieths of
+        // a point), or a step for each list level; a class, since the
+        // page's policy allows no inline style.
+        let steps = match (p.indent, &p.numbering) {
+            (0, Some(n)) if p.outline.is_none() => i32::from(n.level),
+            (indent, _) => indent / 284,
+        };
+        if steps > 0 {
+            let _ = write!(class, " i{}", steps.min(8));
+        }
+        let heading = p
+            .outline
+            .map_or_else(String::new, |level| format!(r#" role="heading" aria-level="{}""#, (level + 2).min(9)));
+        let _ = write!(out, r#"<div class="{class}"{heading}>"#);
+        if !p.label().is_empty() {
+            let edited = self.numbers(flow).next().is_some();
+            let automatic = !edited && twin.is_some_and(|t| t.label() != p.label());
+            let _ = write!(
+                out,
+                r#"<span class="no{}"{}>{}</span>"#,
+                if edited {
+                    " edited"
+                } else if automatic {
+                    " auto"
+                } else {
+                    ""
+                },
+                if automatic { r#" title="앞 문단에 따라 자동으로 바뀐 번호""# } else { "" },
+                esc(p.label())
+            );
+        }
+        out.push_str(r#"<span class="t">"#);
+        let tag = if flow.side == BASE { "del" } else { "ins" };
+        let all = [(0, u32::MAX)];
+        let marks: &[(u32, u32)] = if !flow.counts(p) {
+            &[]
+        } else if flow.whole {
+            &all
+        } else {
+            flow.marks
+        };
+        push_text(out, p, marks, flow.at, tag);
+        if flow.counts(p) {
+            flow.at += units(&p.text) + 1;
+        }
+        for r in &p.notes {
+            let Some(&n) = self.sides[flow.side].notes.get(&(r.kind, r.id.as_str())) else { continue };
+            let word = if r.kind == NoteKind::Footnote { "각주" } else { "미주" };
+            let _ = match self.unit_at.get(&(flow.side, Part::Note(r.kind, n))) {
+                Some(unit) => {
+                    write!(out, r##" <a class="nr" href="#u{unit}">{word} {n}</a>"##)
+                }
+                None => write!(out, r#" <span class="nr">{word} {n}</span>"#),
+            };
+        }
+        out.push_str("</span></div>");
+        for image in &p.pictures {
+            self.picture(out, image, flow);
+        }
+        for text_box in &p.text_boxes {
+            flow.boxes += 1;
+            if flow.unit {
+                out.push_str(r#"<div class="box">"#);
+                self.blocks(out, &text_box.blocks, flow);
+                out.push_str("</div>");
+                continue;
+            }
+            let spot = Spot { textbox: Some(flow.boxes), ..flow.spot };
+            let _ = write!(
+                out,
+                "<div{}><small>글상자 {}</small>",
+                self.target("box", self.sides[flow.side].at(spot)),
+                flow.boxes
+            );
+            let mut inner = self.flow(flow.side, spot, true);
+            self.blocks(out, &text_box.blocks, &mut inner);
+            self.numbering(out, &inner, &all_paragraphs(&text_box.blocks));
+            out.push_str("</div>");
+        }
+    }
+
+    fn blocks(&self, out: &mut String, blocks: &[Block], flow: &mut Flow<'a>) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(p) => self.paragraph(out, p, flow, None),
+                Block::Table(t) => {
+                    let mut rows: Vec<Drawn> = (0..t.rows.len().min(self.caps.lone_rows)).map(Drawn::Row).collect();
+                    if rows.len() < t.rows.len() {
+                        rows.push(Drawn::Left(rows.len()..t.rows.len()));
+                    }
+                    self.table(out, t, &rows, None, flow);
+                }
+            }
+        }
+    }
+
+    /// The numbering changes where `flow` is drawing.
+    fn numbers(&self, flow: &Flow<'_>) -> impl Iterator<Item = &Change> {
+        let here = self.sides[flow.side].at(Spot { picture: None, ..flow.spot });
+        here.iter().map(|&n| &self.changes[n]).filter(|c| c.kind == Kind::Numbering)
+    }
+
+    /// How the paragraphs are numbered, where that changed.
+    fn numbering(&self, out: &mut String, flow: &Flow<'_>, paragraphs: &[&Paragraph]) {
+        if self.numbers(flow).next().is_none() {
+            return;
+        }
+        out.push_str(r#"<div class="nf"><small>번호 형식</small>"#);
+        let mut none = true;
+        for n in paragraphs.iter().filter_map(|p| p.numbering.as_deref()) {
+            none = false;
+            let _ = write!(out, "<span>{}</span>", esc(&describe_numbering(n)));
+        }
+        out.push_str(if none { "<span>번호 없음</span></div>" } else { "</div>" });
+    }
+
+    /// A picture: what it is, and the picture itself where it changed.
+    fn picture(&self, out: &mut String, image: &Image, flow: &mut Flow<'_>) {
+        flow.pictures += 1;
+        let list = self.sides[flow.side].at(Spot { picture: Some(flow.pictures), ..flow.spot });
+        let _ = write!(out, "<figure{}>", self.target("pic", list));
+        let mut facts = vec![format!("그림 {}", flow.pictures)];
+        match image {
+            Image::Embedded(hash) => {
+                let part = self.sides[flow.side].doc.images.get(hash);
+                if let Some(r) = part.and_then(|p| p.raster) {
+                    facts.push(r.media.trim_start_matches("image/").to_uppercase());
+                    facts.push(format!("{} × {} 픽셀", r.width, r.height));
+                }
+                if let Some(p) = part {
+                    facts.push(format!("{}바이트", grouped(p.bytes)));
+                }
+                let data = part.and_then(|p| p.raster.zip(p.data.as_ref()));
+                if list.is_empty() {
+                    // Both sides show the same picture.
+                } else if let Some((r, data)) = data.filter(|(_, d)| d.len() <= self.room.get()) {
+                    self.room.set(self.room.get() - data.len());
+                    let _ = write!(
+                        out,
+                        r#"<img alt="{}" width="{}" height="{}" src="data:{};base64,{}">"#,
+                        facts[0],
+                        r.width,
+                        r.height,
+                        r.media,
+                        base64(data)
+                    );
+                } else {
+                    facts.push("그림은 싣지 않음".to_owned());
+                }
+                facts.push(format!("식별값 {hash:016x}"));
+            }
+            Image::Linked(target) => facts.push(format!("연결된 그림: {}", short(target, 300))),
+            Image::Missing => facts.push("파일에 그림이 없음".to_owned()),
+        }
+        let _ = write!(out, "<figcaption>{}</figcaption></figure>", esc(&facts.join(" · ")));
+    }
+
+    /// A table's `rows` as a grid. `top` is the table's number when its
+    /// cells are compared one by one; otherwise its text is part of what
+    /// `flow` draws.
+    fn table(&self, out: &mut String, t: &Table, rows: &[Drawn], top: Option<usize>, flow: &mut Flow<'a>) {
+        let side = flow.side;
+        // Each row's cells with the grid column they start in.
+        let grid: Vec<Vec<(usize, &Cell)>> = t
+            .rows
+            .iter()
+            .map(|r| {
+                let mut column = (r.before as usize).min(MAX_SPAN);
+                let place = |c| {
+                    let at = column;
+                    column += span(c);
+                    (at, c)
+                };
+                r.cells.iter().map(place).collect()
+            })
+            .collect();
+        let width = grid.iter().filter_map(|r| r.last()).map(|(at, c)| at + span(c)).max().unwrap_or(0);
+        let merged = |r: usize, column: usize| grid[r].iter().any(|(at, c)| *at == column && c.merged_up);
+        // The line each column is free again from: a cell merged with those
+        // below it covers it until then.
+        let mut covered = vec![0; width];
+        let mut labelled = HashSet::new();
+        out.push_str(r#"<div class="tw"><table>"#);
+        for (line, drawn) in rows.iter().enumerate() {
+            let r = match drawn {
+                Drawn::Row(r) => *r,
+                Drawn::Gap | Drawn::Left(_) => {
+                    let (class, mut text) = match drawn {
+                        Drawn::Left(rows) => {
+                            self.trimmed.set(true);
+                            ("left", format!("같은 행 {}개 생략", rows.len()))
+                        }
+                        _ => ("gap", r#"<span class="sr">이 문서에 없는 행</span>"#.to_owned()),
+                    };
+                    let _ = write!(out, r#"<tr class="{class}">"#);
+                    let mut column = 0;
+                    while column < width {
+                        let run = covered[column..].iter().take_while(|until| **until <= line).count();
+                        if run > 0 {
+                            let _ = write!(out, r#"<td colspan="{run}">{}</td>"#, std::mem::take(&mut text));
+                        }
+                        column += run.max(1);
+                    }
+                    out.push_str("</tr>");
+                    continue;
+                }
+            };
+            let spot = |row, column| top.map(|n| Spot { row, column, ..Spot::of(Part::Table(n)) });
+            let at = |spot: Option<Spot>| spot.map_or(&[][..], |s| self.sides[side].at(s));
+            let on_row = at(spot(Some(r + 1), None));
+            let _ = write!(out, "<tr{}>", self.target("", on_row));
+            if let Some((first, _)) = grid[r].first().filter(|(first, _)| *first > 0 && covered[0] <= line) {
+                let _ = write!(out, r#"<td class="void" colspan="{first}"></td>"#);
+            }
+            let mut first = true;
+            for &(column, cell) in &grid[r] {
+                if cell.merged_up && covered[column] > line {
+                    if top.is_none() {
+                        flow.skip(cell);
+                    }
+                    continue;
+                }
+                // Down to the last line of a cell merged with this one,
+                // over any lines drawn between.
+                let (mut end, mut next) = (line + 1, r + 1);
+                for (k, below) in rows.iter().enumerate().skip(line + 1) {
+                    match below {
+                        Drawn::Gap => {}
+                        Drawn::Row(x) if *x == next && merged(next, column) => (end, next) = (k + 1, next + 1),
+                        Drawn::Left(left) if left.clone().all(|x| merged(x, column)) => (end, next) = (k + 1, left.end),
+                        _ => break,
+                    }
+                }
+                let columns = span(cell);
+                covered[column..column + columns].fill(end);
+                let here = spot(Some(r + 1), Some(column + 1));
+                let on_column = at(spot(None, Some(column + 1)));
+                let mut list: Vec<usize> = at(here).iter().chain(on_column).copied().collect();
+                list.sort_unstable();
+                let mut attributes = self.target("", &list);
+                for (name, n) in [("colspan", columns), ("rowspan", (end - line).min(65_000))] {
+                    if n > 1 {
+                        let _ = write!(attributes, r#" {name}="{n}""#);
+                    }
+                }
+                let _ = write!(out, "<td{attributes}>");
+                for (what, changes) in [
+                    ("행", if std::mem::take(&mut first) { on_row } else { &[] }),
+                    ("열", if labelled.insert(column) { on_column } else { &[] }),
+                ] {
+                    for &n in changes {
+                        let status = self.changes[n].status;
+                        let _ = write!(
+                            out,
+                            r#"<small class="chip {}">{what} {}</small>"#,
+                            status_class(status),
+                            status_word(status)
+                        );
+                    }
+                }
+                if cell.merged_up {
+                    // Its first row was left out.
+                    out.push_str(r#"<small class="chip">위 셀에서 이어짐</small>"#);
+                }
+                if let Some(here) = here {
+                    let mut inner = self.flow(side, here, false);
+                    self.blocks(out, &cell.blocks, &mut inner);
+                    self.numbering(out, &inner, &cell_paragraphs(&cell.blocks));
+                } else {
+                    self.blocks(out, &cell.blocks, flow);
+                }
+                out.push_str("</td>");
+            }
+            out.push_str("</tr>");
+        }
+        out.push_str("</table></div>");
+    }
+
+    /// The lines of a body table on one side: opposite its pair's, so a
+    /// row only the other side has leaves a gap, or its own rows alone. A
+    /// long table keeps its first rows and those with or near a change; what
+    /// is left out is left out of both sides alike.
+    fn table_lines(&self, side: usize, tables: [Option<usize>; 2], rows: usize) -> Vec<Drawn> {
+        let paired = tables[BASE].zip(tables[OTHER]).and_then(|pair| self.tables.get(&pair));
+        let alone = |r| {
+            let (base, other) = if side == BASE { (Some(r), None) } else { (None, Some(r)) };
+            Line { base, other, status: Status::Same, twin: None }
+        };
+        let (lines, most, head) = match paired {
+            Some(lines) => (Cow::Borrowed(lines.as_slice()), self.caps.rows, HEAD_ROWS),
+            None => (Cow::Owned((0..rows).map(alone).collect()), self.caps.lone_rows, self.caps.lone_rows),
+        };
+        let changed = |line: &Line| {
+            line.status != Status::Same
+                || [(BASE, line.base), (OTHER, line.other)].iter().any(|&(s, r)| {
+                    r.zip(tables[s]).is_some_and(|(r, table)| self.sides[s].rows.contains(&(table, r + 1)))
+                })
+        };
+        let keep = if lines.len() > most {
+            let mut keep = near(&lines.iter().map(changed).collect::<Vec<_>>());
+            keep[..head].fill(true);
+            keep
+        } else {
+            vec![true; lines.len()]
+        };
+        let mut out = Vec::new();
+        for (line, keep) in lines.iter().zip(keep) {
+            let row = if side == BASE { line.base } else { line.other };
+            match (row, out.last_mut()) {
+                (Some(r), _) if keep => out.push(Drawn::Row(r)),
+                (Some(r), Some(Drawn::Left(left))) if left.end == r => left.end += 1,
+                (Some(r), _) => out.push(Drawn::Left(r..r + 1)),
+                (None, _) => out.push(Drawn::Gap),
+            }
+        }
+        out
+    }
+
+    /// A body block on one side. `tables` are the numbers of the two tables
+    /// when it is one of a pair.
+    fn body_block(
+        &self,
+        out: &mut String,
+        side: usize,
+        at: usize,
+        twin: Option<&'a Block>,
+        tables: [Option<usize>; 2],
+    ) {
+        let this = &self.sides[side];
+        let spot = Spot::of(this.parts[at]);
+        let _ = write!(out, "<div{}>", self.target(side_class(side), this.at(spot)));
+        let mut flow = self.flow(side, spot, false);
+        match &this.doc.body[at] {
+            Block::Paragraph(p) => {
+                let twin = twin.and_then(|b| if let Block::Paragraph(p) = b { Some(p) } else { None });
+                self.paragraph(out, p, &mut flow, twin);
+                self.numbering(out, &flow, &[p]);
+            }
+            Block::Table(t) => {
+                let number = tables[side];
+                let lines = self.table_lines(side, tables, t.rows.len());
+                self.table(out, t, &lines, number, &mut flow);
+            }
+        }
+        out.push_str("</div>");
+    }
+
+    fn table_number(&self, side: usize, at: Option<usize>) -> Option<usize> {
+        at.and_then(|at| if let Part::Table(n) = self.sides[side].parts[at] { Some(n) } else { None })
+    }
+
+    /// The gutter between the columns: a button for each change, or one for
+    /// all of a table's.
+    fn tags(&self, out: &mut String, list: &[usize], table: bool) {
+        out.push_str(r#"<div class="mid">"#);
+        let button = |out: &mut String, class: &str, list: &[usize], text: &str, title: &str| {
+            let numbers: Vec<String> = list.iter().map(usize::to_string).collect();
+            let _ = write!(
+                out,
+                r#"<button type="button" class="tag {class}" data-c="{}" title="{title}">{text}</button>"#,
+                numbers.join(" ")
+            );
+        };
+        if table && list.len() > TABLE_TAGS {
+            let title = format!("{}–{}번째 차이", list[0] + 1, list[list.len() - 1] + 1);
+            button(out, "chg", list, &format!("표 {}건", list.len()), &title);
+        } else {
+            for &n in list {
+                let c = &self.changes[n];
+                let (what, at) = label(c);
+                let class = if c.kind == Kind::Numbering { "num" } else { status_class(c.status) };
+                button(out, class, &[n], &what, format!("{}번째 차이 {at}", n + 1).trim_end());
+            }
+        }
+        out.push_str("</div>");
+    }
+
+    /// The changes on a body line, in order.
+    fn on_line(&self, line: &Line) -> Vec<usize> {
+        let mut out: Vec<usize> = [(BASE, line.base), (OTHER, line.other)]
+            .into_iter()
+            .filter_map(|(s, at)| self.sides[s].by_block.get(&self.sides[s].parts[at?]))
+            .flatten()
+            .copied()
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// A line's block: the other side's, or the base's when only it has one.
+    fn block(&self, line: &Line) -> &'a Block {
+        match (line.base, line.other) {
+            (_, Some(at)) => &self.sides[OTHER].doc.body[at],
+            (Some(at), None) => &self.sides[BASE].doc.body[at],
+            (None, None) => unreachable!("a line has a side"),
+        }
+    }
+
+    fn row_of(&self, line: &Line) -> Row {
+        let automatic = || matches!(self.block(line), Block::Paragraph(p) if p.is_computed_only());
+        if !self.on_line(line).is_empty() {
+            Row::Changed
+        } else if line.status == Status::Same || automatic() {
+            Row::Same
+        } else {
+            Row::Filtered
+        }
+    }
+
+    /// A line of the body as a row; `n` is its number, and `moved` the row
+    /// its moved counterpart is.
+    fn row(&self, out: &mut String, n: usize, line: &Line, row: Row, moved: Option<usize>) {
+        let list = self.on_line(line);
+        let class = match row {
+            Row::Same => "same",
+            Row::Filtered | Row::Changed => "dif",
+        };
+        let _ = write!(out, r#"<div class="row {class}" id="r{n}">"#);
+        let at = [line.base, line.other];
+        let tables = [self.table_number(BASE, line.base), self.table_number(OTHER, line.other)];
+        let twin = |s: usize| line.twin.filter(|_| at[s].is_none()).map(|t| &self.sides[s].doc.body[t]);
+        for side in [BASE, OTHER] {
+            let opposite = 1 - side;
+            if let Some(block) = at[side] {
+                let facing = at[opposite].map(|t| &self.sides[opposite].doc.body[t]).or_else(|| twin(opposite));
+                self.body_block(out, side, block, facing, tables);
+            } else {
+                self.gap(out, side, line, row, moved);
+            }
+            if side == BASE {
+                if row == Row::Filtered {
+                    out.push_str(r#"<div class="mid"><small>표시 제외</small></div>"#);
+                } else {
+                    self.tags(out, &list, matches!(self.block(line), Block::Table(_)));
+                }
+            }
+        }
+        out.push_str("</div>");
+    }
+
+    /// The side of a row that has no block of its own.
+    fn gap(&self, out: &mut String, side: usize, line: &Line, row: Row, moved: Option<usize>) {
+        let class = side_class(side);
+        if let Some(to) = moved.filter(|_| row != Row::Same) {
+            let _ = write!(
+                out,
+                r##"<div class="{class} gap"><a class="to" href="#r{to}">{}</a>"##,
+                if side == BASE { "원래 위치로" } else { "옮긴 위치로" }
+            );
+            // A paragraph moved and edited shows its old words beside the
+            // new ones, as a paragraph edited in place does.
+            let from = line.twin.filter(|_| side == BASE);
+            if let Some((at, Block::Paragraph(p))) = from.map(|at| (at, &self.sides[BASE].doc.body[at])) {
+                let part = self.sides[BASE].parts[at];
+                let flow = self.flow(BASE, Spot::of(part), false);
+                if flow.whole || !flow.marks.is_empty() {
+                    out.push_str(r#"<div class="echo"><small>옮기기 전 문구</small><div class="p"><span class="t">"#);
+                    push_text(out, p, if flow.whole { &[(0, u32::MAX)] } else { flow.marks }, 0, "del");
+                    out.push_str("</span></div></div>");
+                }
+            }
+            out.push_str("</div>");
+        } else if row == Row::Same {
+            let _ = write!(out, r#"<div class="{class} none"><small>자동 생성 항목</small></div>"#);
+        } else {
+            let file = if side == BASE { "기준 문서에 없음" } else { "비교 문서에 없음" };
+            let _ = write!(out, r#"<div class="{class} gap"><span class="sr">{file}</span></div>"#);
+        }
+    }
+
+    /// A note, header, footer, or section that changed, with both values.
+    fn unit(&self, out: &mut String, n: usize, unit: &Unit) {
+        let _ = write!(out, r#"<div class="row dif" id="u{n}">"#);
+        for side in [BASE, OTHER] {
+            match unit.sides[side] {
+                None => {
+                    let file = if side == BASE { "기준 문서에 없음" } else { "비교 문서에 없음" };
+                    let _ =
+                        write!(out, r#"<div class="{} gap"><span class="sr">{file}</span></div>"#, side_class(side));
+                }
+                Some(Part::Section(k)) => self.section(out, side, k, unit),
+                Some(part) => {
+                    let spot = Spot::of(part);
+                    let _ = write!(
+                        out,
+                        "<div{}><small>{}</small>",
+                        self.target(side_class(side), self.sides[side].at(spot)),
+                        part_name(part)
+                    );
+                    let blocks = self.unit_blocks(side, part);
+                    let mut flow = self.flow(side, spot, true);
+                    self.blocks(out, blocks, &mut flow);
+                    self.numbering(out, &flow, &all_paragraphs(blocks));
+                    out.push_str("</div>");
+                }
+            }
+            if side == BASE {
+                self.tags(out, &unit.changes, false);
+            }
+        }
+        out.push_str("</div>");
+    }
+
+    fn unit_blocks(&self, side: usize, part: Part) -> &'a [Block] {
+        let doc = self.sides[side].doc;
+        match part {
+            Part::Note(NoteKind::Footnote, n) => doc.footnotes.get(n - 1).map_or(&[], |x| &x.blocks),
+            Part::Note(NoteKind::Endnote, n) => doc.endnotes.get(n - 1).map_or(&[], |x| &x.blocks),
+            Part::Header { footer, section, slot } => {
+                let stories = if footer { &doc.footers } else { &doc.headers };
+                let story = doc.header_in(footer, section - 1, slot).and_then(|k| stories.get(k));
+                story.map_or(&[], |s| &s.blocks)
+            }
+            _ => &[],
+        }
+    }
+
+    /// A section's page setup: what differs from the other side's, or all
+    /// of it when only one side has the section.
+    fn section(&self, out: &mut String, side: usize, k: usize, unit: &Unit) {
+        let setup = |side: usize| {
+            let section = unit.sides[side].and(self.sides[side].doc.sections.get(k - 1));
+            section.map(page_setup).unwrap_or_default()
+        };
+        let (here, there) = (setup(side), setup(1 - side));
+        let tag = if side == BASE { "del" } else { "ins" };
+        let _ = write!(
+            out,
+            "<div{}><small>{}</small><dl>",
+            self.target(side_class(side), &unit.changes),
+            part_name(Part::Section(k))
+        );
+        for (name, value) in &here {
+            if there.iter().any(|(n, v)| n == name && v == value) {
+                continue;
+            }
+            let value = esc(value);
+            let _ = if there.is_empty() {
+                write!(out, "<dt>{name}</dt><dd>{value}</dd>")
+            } else {
+                write!(out, "<dt>{name}</dt><dd><{tag}>{value}</{tag}></dd>")
+            };
+        }
+        out.push_str("</dl></div>");
+    }
+}
+
+const fn side_class(side: usize) -> &'static str {
+    if side == BASE { "side b" } else { "side o" }
+}
+
+fn span(cell: &Cell) -> usize {
+    (cell.span as usize).clamp(1, MAX_SPAN)
+}
+
+/// Which items are marked or within [`CONTEXT`] of one that is.
+fn near(marked: &[bool]) -> Vec<bool> {
+    let mut out = marked.to_vec();
+    for (k, _) in marked.iter().enumerate().filter(|(_, m)| **m) {
+        out[k.saturating_sub(CONTEXT)..(k + CONTEXT + 1).min(marked.len())].fill(true);
+    }
+    out
+}
+
+/// A number with its thousands apart.
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (k, c) in digits.chars().enumerate() {
+        if k > 0 && (digits.len() - k).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn part_name(part: Part) -> String {
+    match part {
+        Part::Note(NoteKind::Footnote, n) => format!("각주 {n}"),
+        Part::Note(NoteKind::Endnote, n) => format!("미주 {n}"),
+        Part::Header { footer, section, slot } => {
+            let slot = match slot {
+                HeaderType::Default => "기본",
+                HeaderType::First => "첫 쪽",
+                HeaderType::Even => "짝수 쪽",
+            };
+            format!("{} · {section}구역 · {slot}", if footer { "바닥글" } else { "머리글" })
+        }
+        Part::Section(n) => format!("{n}구역"),
+        Part::Paragraph(n) => format!("문단 {n}"),
+        Part::Table(n) => format!("표 {n}"),
+    }
+}
+
+/// What [`Section::describe`] compares, one property at a time: lengths in
+/// points, exact, with millimetres beside them.
+fn page_setup(s: &Section) -> Vec<(&'static str, String)> {
+    let points = |twips: i64| {
+        let text = format!("{:.2}", twips as f64 / 20.0);
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+    let mm = |twips: i64| format!("{:.1}", twips as f64 * 25.4 / 1440.0);
+    let mut out = vec![("방향", if s.landscape { "가로" } else { "세로" }.to_owned())];
+    out.push((
+        "용지",
+        s.page.map_or_else(
+            || "지정 안 함".to_owned(),
+            |(w, h)| {
+                let (w, h) = (i64::from(w), i64::from(h));
+                format!("{} × {} pt ({} × {} mm)", points(w), points(h), mm(w), mm(h))
+            },
+        ),
+    ));
+    let names = ["위 여백", "오른쪽 여백", "아래 여백", "왼쪽 여백", "머리글 위치", "바닥글 위치", "제본 여백"];
+    for (k, name) in names.into_iter().enumerate() {
+        let value = s.margins.map(|m| i64::from(m[k]));
+        out.push((name, value.map_or_else(|| "지정 안 함".to_owned(), |v| format!("{} pt ({} mm)", points(v), mm(v)))));
+    }
+    out.push((
+        "단",
+        match (s.columns, s.column_space) {
+            (1, _) => "1단".to_owned(),
+            (n, Some(space)) => format!("{n}단, 간격 {} pt", points(space.into())),
+            (n, None) => format!("{n}단"),
+        },
+    ));
+    out.push(("첫 쪽 머리글·바닥글", if s.title_page { "다르게" } else { "같게" }.to_owned()));
+    out.push(("구역 시작", s.start.as_deref().unwrap_or("nextPage").to_owned()));
+    out
+}
+
+/// The notes, headers, footers, and sections with changes, in the order the
+/// comparison lists them. Their changes' ids share all but the last part
+/// (`note:f1:f1:`), which names the unit on each side.
+fn units_of(changes: &[Change]) -> Vec<Unit> {
+    let mut out: Vec<Unit> = Vec::new();
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    for (n, c) in changes.iter().enumerate() {
+        let Some((name, _)) = c.id.rsplit_once(':') else { continue };
+        let mut parts = name.split(':');
+        let (Some(part), Some(base), Some(other)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if part == "body" {
+            continue;
+        }
+        let k = *by_name.entry(name).or_insert_with(|| {
+            out.push(Unit { sides: [base, other].map(|side| Spot::named(part, side)), changes: Vec::new() });
+            out.len() - 1
+        });
+        out[k].changes.push(n);
+    }
+    out
+}
+
+/// An outline entry: a heading, or a group after the body.
+struct Entry {
+    href: String,
+    level: u8,
+    title: String,
+    changes: usize,
+}
+
+fn render_within(
+    comparison: &Comparison,
+    base: &Document,
+    other: &Document,
+    report: &Report<'_>,
+    caps: Caps,
+) -> String {
+    let changes = &comparison.changes;
+    let units = units_of(changes);
+    let mut unit_at = HashMap::new();
+    for (n, unit) in units.iter().enumerate() {
+        for side in [BASE, OTHER] {
+            if let Some(part) = unit.sides[side] {
+                unit_at.entry((side, part)).or_insert(n);
+            }
+        }
+    }
+    let page = Page {
+        changes,
+        tables: &comparison.pairing.tables,
+        sides: [Side::new(base, changes, BASE), Side::new(other, changes, OTHER)],
+        unit_at,
+        caps,
+        room: Counter::new(caps.pictures),
+        trimmed: Counter::new(false),
+    };
+
+    let mut main = String::new();
+    let mut outline = body(&mut main, &page, &comparison.pairing.body);
+    groups(&mut main, &page, &units, &mut outline);
+
+    let title = format!("{} ↔ {}", report.base, report.other);
+    let hash = |text: &str| base64(&sha256(text.as_bytes()));
+    let mut out = String::with_capacity(main.len() + STYLE.len() + SCRIPT.len() + (1 << 14));
+    let _ = write!(
+        out,
+        concat!(
+            r#"<!doctype html><html lang="ko"><head><meta charset="utf-8">"#,
+            r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; "#,
+            r#"style-src 'sha256-{}'; script-src 'sha256-{}'; base-uri 'none'; form-action 'none'">"#,
+            r#"<meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>{}</style></head>"#
+        ),
+        hash(STYLE),
+        hash(SCRIPT),
+        esc(&title),
+        STYLE
+    );
+    // The script's words for each change: `label`'s, never a document's.
+    let labels: Vec<String> = changes.iter().map(label).map(|(what, at)| format!("{what} {at}")).collect();
+    let labels: Vec<&str> = labels.iter().map(|l| l.trim_end()).collect();
+    let _ = write!(out, r#"<body data-l="{}">"#, labels.join("|"));
+    header(&mut out, comparison, report);
+    out.push_str(r#"<div class="work"><nav id="toc" aria-label="목차">"#);
+    for e in &outline {
+        let _ = write!(
+            out,
+            r#"<a href="{}" class="l{}{}"><span>{}</span>{}</a>"#,
+            e.href,
+            e.level.min(5),
+            if e.changes == 0 { "" } else { " has" },
+            esc(&e.title),
+            if e.changes == 0 { String::new() } else { format!(r#"<b title="차이 {0}건">{0}</b>"#, e.changes) }
+        );
+    }
+    let _ = write!(
+        out,
+        concat!(
+            r#"</nav><main><div class="names"><div class="b"><small>기준</small>{}{}</div><div class="mid"></div>"#,
+            r#"<div class="o"><small>비교</small>{}{}</div></div>"#
+        ),
+        esc(report.base),
+        view_note(base),
+        esc(report.other),
+        view_note(other)
+    );
+    if changes.is_empty() && comparison.omitted.is_empty() {
+        let _ = write!(
+            out,
+            r#"<p class="clean"><b>차이가 없습니다.</b> 두 문서의 내용이 같습니다.{}</p>"#,
+            if comparison.summary.computed > 0 { " Word가 자동으로 계산한 값만 다릅니다." } else { "" }
+        );
+    }
+    out.push_str(&main);
+    let _ = write!(
+        out,
+        concat!(
+            r#"<footer>빈 문단과 바뀌지 않은 각주·미주, 머리글·바닥글, 쪽 설정은 싣지 않습니다. "#,
+            r#"서식은 글에 직접 준 굵게·기울임·밑줄만 보이며 비교하지 않습니다.{}</footer></main></div>"#,
+            "<script>{}</script></body></html>\n"
+        ),
+        if page.trimmed.get() {
+            " 파일이 커지지 않도록 바뀌지 않은 내용 일부를 생략했고, 생략한 자리에 표시했습니다."
+        } else {
+            ""
+        },
+        SCRIPT
+    );
+    out
+}
+
+/// Which text of a document with tracked changes is shown.
+fn view_note(doc: &Document) -> String {
+    if doc.revisions.is_empty() {
+        return String::new();
+    }
+    let view = match doc.view {
+        View::Accept => "추적된 변경 적용 후",
+        View::Reject => "추적된 변경 적용 전",
+    };
+    format!(r#" <span class="view">({view})</span>"#)
+}
+
+/// The body's rows: changed ones with a little around them and the heading
+/// above, and the rest in folds. Returns the outline.
+fn body(out: &mut String, page: &Page<'_>, lines: &[Line]) -> Vec<Entry> {
+    let rows: Vec<Row> = lines.iter().map(|l| page.row_of(l)).collect();
+    // Where each block is drawn, for the links between the two places of a
+    // moved one.
+    let at = |side: usize| -> HashMap<usize, usize> {
+        let place = |l: &Line| if side == BASE { l.base } else { l.other };
+        lines.iter().enumerate().filter_map(|(n, l)| place(l).map(|at| (at, n))).collect()
+    };
+    let drawn = [at(BASE), at(OTHER)];
+    let moved = |l: &Line| {
+        l.twin.and_then(|t| if l.base.is_some() { drawn[OTHER].get(&t) } else { drawn[BASE].get(&t) }).copied()
+    };
+    let heading = |l: &Line| match page.block(l) {
+        Block::Paragraph(p) if !p.text.trim().is_empty() => p.outline.map(|level| (level, p.title())),
+        _ => None,
+    };
+    let titles: Vec<Option<(u8, String)>> = lines.iter().map(heading).collect();
+
+    let mut open = near(&rows.iter().map(|r| *r != Row::Same).collect::<Vec<_>>());
+    let mut above = None;
+    for n in 0..lines.len() {
+        if titles[n].is_some() {
+            above = Some(n);
+        } else if let Some(h) = above.filter(|_| rows[n] != Row::Same) {
+            open[h] = true;
+        }
+    }
+    // A short run stays open: its fold would take as much room.
+    for run in open.chunk_by_mut(|a, b| a == b) {
+        if run.len() < MIN_FOLD {
+            run.fill(true);
+        }
+    }
+    // The element an outline link leads to: a row, or the note standing for
+    // rows left out.
+    let mut targets: Vec<usize> = (0..lines.len()).collect();
+    let mut n = 0;
+    while n < lines.len() {
+        if open[n] {
+            page.row(out, n, &lines[n], rows[n], moved(&lines[n]));
+            n += 1;
+            continue;
+        }
+        let end = (n..lines.len()).find(|&k| open[k]).unwrap_or(lines.len());
+        let mut inside = titles[n..end].iter().flatten().map(|(_, t)| esc(&short(t, 40)));
+        let first = inside.next();
+        let range = match (first, inside.next_back()) {
+            (Some(a), Some(b)) => format!(" <span>{a} – {b}</span>"),
+            (Some(a), None) => format!(" <span>{a}</span>"),
+            (None, _) => String::new(),
+        };
+        if out.len() >= page.caps.page {
+            page.trimmed.set(true);
+            targets[n..end].fill(n);
+            let count = end - n;
+            let _ = write!(out, r#"<p class="omit" id="r{n}">바뀌지 않은 문단·표 {count}개 생략{range}</p>"#);
+        } else {
+            let _ = write!(out, r#"<details class="fold"><summary>바뀌지 않은 문단·표 {}개{range}</summary>"#, end - n);
+            for k in n..end {
+                page.row(out, k, &lines[k], rows[k], moved(&lines[k]));
+            }
+            out.push_str("</details>");
+        }
+        n = end;
+    }
+
+    let mut outline: Vec<Entry> = Vec::new();
+    if titles.first().is_some_and(Option::is_none) {
+        outline.push(Entry { href: "#r0".to_owned(), level: 0, title: "문서 시작".to_owned(), changes: 0 });
+    }
+    let lowest = titles.iter().flatten().map(|(level, _)| *level).min().unwrap_or(0);
+    for (n, line) in lines.iter().enumerate() {
+        // A moved block counts, and a moved heading stands, where it went.
+        let left = line.status == Status::Moved && line.other.is_none();
+        if let Some((level, title)) = titles[n].as_ref().filter(|_| !left) {
+            outline.push(Entry {
+                href: format!("#r{}", targets[n]),
+                level: level - lowest,
+                title: short(title, 120),
+                changes: 0,
+            });
+        }
+        if !left && let Some(entry) = outline.last_mut() {
+            entry.changes += page.on_line(line).len();
+        }
+    }
+    outline
+}
+
+/// What follows the body: each kind of unit under its own title.
+fn groups(out: &mut String, page: &Page<'_>, units: &[Unit], outline: &mut Vec<Entry>) {
+    for (id, title) in [(0, "각주·미주"), (1, "머리글·바닥글"), (2, "쪽 설정")] {
+        let mine = |u: &&(usize, &Unit)| match u.1.sides[BASE].or(u.1.sides[OTHER]) {
+            Some(Part::Note(..)) => id == 0,
+            Some(Part::Header { .. }) => id == 1,
+            _ => id == 2,
+        };
+        let all: Vec<(usize, &Unit)> = units.iter().enumerate().collect();
+        let here: Vec<&(usize, &Unit)> = all.iter().filter(mine).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let _ = write!(out, r#"<h2 class="group" id="g{id}">{title}</h2>"#);
+        for (n, unit) in &here {
+            page.unit(out, *n, unit);
+        }
+        outline.push(Entry {
+            href: format!("#g{id}"),
+            level: 0,
+            title: title.to_owned(),
+            changes: here.iter().map(|(_, u)| u.changes.len()).sum(),
+        });
+    }
+}
+
+/// A warning's title for the codes the CLI gives; another shows its code.
+fn warning_word(code: &str) -> &str {
+    match code {
+        "tracked_changes" => "변경 내용 추적",
+        "not_compared" => "비교하지 않은 내용",
+        "numbering_unknown" => "알 수 없는 번호 형식",
+        "alignment_fallback" => "짝 맞추기 제한",
+        code => code,
+    }
+}
+
+fn header(out: &mut String, comparison: &Comparison, report: &Report<'_>) {
+    let total = comparison.changes.len();
+    let _ = write!(
+        out,
+        concat!(
+            r#"<header class="bar"><h1><span>{}</span><i>↔</i><span>{}</span></h1><p class="tally">"#,
+            "<span><b>차이 {}건</b></span>"
+        ),
+        esc(report.base),
+        esc(report.other),
+        total
+    );
+    for kind in Kind::ALL {
+        let n = comparison.changes.iter().filter(|c| c.kind == kind).count();
+        if n > 0 {
+            let _ = write!(out, "<span>{} {n}</span>", kind_word(kind));
+        }
+    }
+    if comparison.summary.computed > 0 {
+        let _ = write!(
+            out,
+            r#"<span title="쪽 번호, 목차, 상호 참조, 날짜와 앞 문단에 따라 바뀐 번호는 차이로 세지 않습니다">자동 계산만 다름 {}</span>"#,
+            comparison.summary.computed
+        );
+    }
+    let off = if total == 0 { " disabled" } else { "" };
+    let _ = write!(
+        out,
+        concat!(
+            r#"</p><div class="ctl"><button type="button" id="tocbtn" aria-expanded="false" aria-controls="toc">목차</button>"#,
+            r#"<button type="button" id="prev" title="이전 차이 (P 또는 K)"{off}>이전<kbd>P</kbd></button>"#,
+            r#"<span id="at" aria-live="polite"><b id="pos">{pos}</b><span id="what"></span></span>"#,
+            r#"<button type="button" id="next" class="primary" title="다음 차이 (N 또는 J)"{off}>다음<kbd>N</kbd></button>"#,
+            r#"<label class="check"><input type="checkbox" id="only" checked> 변경만 보기</label></div>"#,
+            r#"<div class="legend"><span class="lb">기준·삭제</span><span class="lo">비교·추가</span><span class="lm">이동</span>"#,
+            r#"<span class="ln">번호 변경</span><span class="lf">자동 계산</span></div></header>"#
+        ),
+        off = off,
+        pos = if total == 0 { "차이 없음".to_owned() } else { format!("– / {total}") }
+    );
+    let filtered: Vec<String> = Kind::ALL
+        .into_iter()
+        .filter_map(|k| comparison.omitted.get(k.as_str()).map(|n| format!("{} {n}건", kind_word(k))))
+        .collect();
+    if report.warnings.is_empty() && filtered.is_empty() {
+        return;
+    }
+    out.push_str(r#"<div class="warn" role="note">"#);
+    if !filtered.is_empty() {
+        let _ = write!(
+            out,
+            "<p><b>일부만 표시</b> 고른 종류의 차이만 표시했습니다. 표시하지 않은 차이: {}</p>",
+            filtered.join(", ")
+        );
+    }
+    for (code, message) in report.warnings {
+        let _ = write!(out, "<p><b>{}</b> {}</p>", esc(warning_word(code)), esc(message));
+    }
+    out.push_str("</div>");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docx::diff::{CompareOptions, compare};
+    use crate::docx::model::Emphasis;
+
+    #[test]
+    fn base64_matches_the_rfc_vectors() {
+        for (text, coded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(text.as_bytes()), coded);
+        }
+    }
+
+    #[test]
+    fn controls_are_dropped_and_markup_escaped() {
+        assert_eq!(esc("a\u{0}\u{1b}<\"'&>\t\n"), "a&lt;&quot;&#39;&amp;&gt;\t\n");
+    }
+
+    #[test]
+    fn a_mark_is_one_element_over_formatting_and_computed_text() {
+        let bold = Look { bold: true, ..Look::default() };
+        let p = Paragraph {
+            text: "😀가나다라".to_owned(),
+            emphasis: vec![Emphasis { range: 7..10, look: bold }],
+            computed: std::iter::once(10..13).collect(),
+            ..Paragraph::default()
+        };
+        let drawn = |marks: &[(u32, u32)], from| {
+            let mut out = String::new();
+            push_text(&mut out, &p, marks, from, "ins");
+            out.replace(r#" title="Word가 자동으로 계산한 값""#, "")
+        };
+        assert_eq!(drawn(&[(2, 5)], 0), r#"😀<ins>가<b>나</b><span class="f">다</span></ins>라"#);
+        // A later paragraph of a longer text: its marks start at `from`.
+        assert_eq!(drawn(&[(0, 4), (15, 16)], 10), r#"😀가<b>나</b><span class="f">다</span><ins>라</ins>"#);
+    }
+
+    /// A long unchanged document with one change, under a page cap: the
+    /// change stays, folds are counted, and outline links still lead
+    /// somewhere.
+    #[test]
+    fn a_page_over_its_cap_counts_unchanged_blocks_instead() {
+        let build = |changed: &str| {
+            let paragraph = |n: usize| Paragraph {
+                text: if n == 50 { changed.to_owned() } else { format!("Clause {n} stands.") },
+                outline: n.is_multiple_of(10).then_some(0),
+                ..Paragraph::default()
+            };
+            (0..100).map(paragraph).map(Block::Paragraph).collect::<Vec<_>>()
+        };
+        let doc = |body| Document { body, ..empty() };
+        let (a, b) = (doc(build("The fee is 10.")), doc(build("The fee is 20.")));
+        let c = compare(&a, &b, &CompareOptions::default());
+        let html = render_within(&c, &a, &b, &Report::default(), Caps { page: 0, ..Caps::default() });
+        assert!(html.contains("<ins>20</ins>") && !html.contains("Clause 30 stands.</span></div>"));
+        assert!(html.contains("생략") && html.contains("일부를 생략했고"));
+        for link in html.split("href=\"#").skip(1) {
+            let id = link.split('"').next().unwrap();
+            assert!(html.contains(&format!(" id=\"{id}\"")), "{id}");
+        }
+    }
+
+    #[test]
+    fn pictures_stop_at_the_cap() {
+        let room = Caps { pictures: 0, ..Caps::default() };
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0";
+        let doc = |hash| {
+            let p = Paragraph { text: "See.".into(), pictures: vec![Image::Embedded(hash)], ..Paragraph::default() };
+            let part = super::super::model::ImagePart::new(png, &mut 1000);
+            Document { body: vec![Block::Paragraph(p)], images: [(hash, part)].into(), ..empty() }
+        };
+        let (a, b) = (doc(1), doc(2));
+        let c = compare(&a, &b, &CompareOptions::default());
+        assert!(render(&c, &a, &b, &Report::default()).contains("<img"));
+        let html = render_within(&c, &a, &b, &Report::default(), room);
+        assert!(!html.contains("<img") && html.contains("그림은 싣지 않음"));
+    }
+
+    fn empty() -> Document {
+        crate::docx::read_bytes(docdif_fixtures::basic().to_bytes(), View::Accept).unwrap()
+    }
+}
