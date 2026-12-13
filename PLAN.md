@@ -49,9 +49,10 @@ Status:
   real document has been looked at (TODO.md).
 - M5 done on 2026-12-14: the agent skill with evals on an invented pair of
   contracts, the release workflow, and update checks. The workflow has not
-  run: its scripts were run locally on a dummy archive. The evals were
-  followed once by the skill's author, which is a self-check, not an
-  independent run (TODO.md).
+  run: its scripts were run locally on a dummy archive. A fresh agent
+  passed the first six evals; the seventh (a sent draft with its own
+  tracked changes) came out of that review and has not been tried
+  (TODO.md).
 - Next action: the maintainer pushes the tag `v0.0.1` when ready
   (AGENTS.md, "Release"). Then the work under "After v1", in its order.
 
@@ -254,25 +255,28 @@ different formats and, once it is built, `word_failed` for the converter.
 pptdif's design ("Update checks" in its PLAN.md), from the first release.
 `crates/docdif-cli/src/release_check.rs` is ported from its `716fa69`.
 
-- **Request.** Only a GET of
-  `https://github.com/cpaikr/docdif/releases/latest/download/release-manifest.json`,
-  with the User-Agent `docdif/<version>`, over HTTPS with the operating
-  system's trust store. A 404 means no release has a manifest; it is cached
-  for a day and stays quiet, so every release must carry one (the workflow
-  writes it).
-- **When.** Only a successful `compare` that prints a JSON envelope, and
-  `version --check`. Everything else stays local.
+- **Network.** What is contacted, sent, and cached, and when:
+  ["Network use"](skills/docdif/references/installation.md#network-use).
+  The request is a GET of
+  `https://github.com/cpaikr/docdif/releases/latest/download/release-manifest.json`.
+  A 404 means no release has a manifest; it is cached for a day and stays
+  quiet, so every release must carry one (the workflow writes it). The
+  latest release must be a plain version, or every check reports a problem
+  (the workflow refuses other tags).
+- **`version --check`** asks whatever the cache and the cooldown say, and
+  falls back on the cache without an answer. pptdif's does not ask then.
 - **Output.** `advisories`, omitted when empty: `update_available`,
   `update_incomplete_distribution` (a newer release without this platform's
   archive), `update_check_stale`, `update_check_unavailable`,
-  `update_check_problem`, `version_uncomparable`.
-- **Cache and budget.** `release-check-v1.json` in the user cache directory
-  or `DOCDIF_CACHE_DIR`; refreshed after 24 hours, or an hour after a
-  failure. The attempt is saved first, so a broken cache cannot make every
-  comparison a request. 1.5 seconds and 64 KiB at most.
+  `update_check_problem`, `version_uncomparable`. Missing or stale evidence
+  stays quiet for 5 seconds after an attempt, which may be another
+  process's still running.
+- **Cache and budget.** `release-check-v1.json`. The attempt is saved
+  first, so a broken cache cannot make every comparison a request. 1.5
+  seconds and 64 KiB at most.
 - **Opt-out and tests.** `DOCDIF_NO_UPDATE_CHECK` (not empty, not `0`)
   skips cache and network. `DOCDIF_RELEASE_ORIGIN` replaces github.com in
-  debug builds only.
+  debug builds only, and is asked without a proxy.
 - **No `upgrade` command**, unlike pptdif: the advisory names the release
   page or the `cargo install` command. A build does not know which it came
   from, so on Windows x64 it names both.

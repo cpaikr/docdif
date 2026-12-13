@@ -19,9 +19,8 @@ holds what is left. Remove an item when it lands.
   PLAN.md ("File types") but in no milestone and not built. Such inputs fail
   with `unsupported_format` (an `.rtf` with `invalid_archive`), and the
   skill asks for a `.docx` copy. Give it a milestone or drop the decision.
-- **An independent run of the skill's evals** (`skills/docdif/evals/`): so
-  far only its author has followed them, and the trigger cases have not been
-  tried.
+- **The skill's evals** (`skills/docdif/evals/`): a fresh agent passed 1 to
+  6 on 2026-12-14. Eval 7 and the trigger cases have not been tried.
 - **The report on real documents:** it has been seen only on invented ones.
   Look at a long contract with large tables and pictures, and at a browser
   other than Edge.
@@ -117,7 +116,12 @@ siblings need this only if they adopt that rule.
 `release_check.rs` came from pptdif `716fa69` in M5. It keeps the request
 in the same file and has no `upgrade` to point at; the design is the same.
 Its tests that the request and the cache say nothing of the compared files,
-and that an oversized manifest is refused, are not in pptdif.
+and that an oversized manifest is refused, are not in pptdif. Likely needed
+there too, from M5's review: `version --check` asks during the cooldown; a
+missing answer says why; another process's attempt is given 5 seconds;
+tests ask the local origin without a proxy; the release links the C runtime
+statically, takes only plain versions on main, runs the tests, and is made
+by one `gh release create --verify-tag`, so a re-run is safe.
 
 ## Verification
 

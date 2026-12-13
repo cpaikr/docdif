@@ -1,6 +1,8 @@
-//! Writes two versions of an invented contract that differ in most of the
-//! ways docdif reports: the files the skill's evals ask about
-//! (`skills/docdif/evals/`), and a pair for looking at the HTML report.
+//! Writes three versions of an invented contract, the files the skill's
+//! evals ask about (`skills/docdif/evals/`). The first two differ in most of
+//! the ways docdif reports, and are a pair for looking at the HTML report.
+//! The third is the second as the other party returned it: the tracked
+//! change sent is still there, one edit is tracked, and one is not.
 //!
 //! Usage: `cargo run -p docdif-fixtures --example write_demo -- DIR`
 
@@ -18,6 +20,8 @@ struct Version {
     photograph_level: u8,
     /// The runs of the clause limiting damages.
     damages: String,
+    /// The runs of the clause on the term.
+    term: String,
     /// The cached result of the cross-reference to the confidentiality
     /// article, whose number an inserted article moves.
     confidentiality: &'static str,
@@ -66,7 +70,7 @@ fn contract(v: &Version, warranty: &[String], late: (&str, &str), subcontract: &
         ),
         late.1.to_owned(),
         styled("Heading2", "계약기간"),
-        numbered(1, 1, "계약기간은 서명한 날부터 1년으로 한다."),
+        clause(1, &v.term),
     ]
     .concat();
     numbered_document(&blocks)
@@ -75,11 +79,48 @@ fn contract(v: &Version, warranty: &[String], late: (&str, &str), subcontract: &
         .footer(HeaderType::Default, &format!("<w:p>{}</w:p>", field_runs("PAGE", "1")))
 }
 
+/// The runs of a tracked replacement of `old` by `new`.
+fn replaced(id: u32, by: &str, old: &str, new: &str) -> String {
+    let next = id + 1;
+    format!(
+        r#"<w:del w:id="{id}" {by}><w:r><w:delText>{old}</w:delText></w:r></w:del><w:ins w:id="{next}" {by}>{}</w:ins>"#,
+        run(new)
+    )
+}
+
+/// The clause on late payment at `rate` percent a day.
+fn late(rate: &str) -> String {
+    numbered(1, 1, &format!("지급이 늦으면 늦은 날마다 미지급액의 {rate}퍼센트를 더한다."))
+}
+
+/// The second draft, which still carries one edit as a tracked change.
+fn second(late: &str, term: String) -> RawDocument {
+    let by = r#"w:author="검토자" w:date="2026-03-09T09:00:00Z""#;
+    let damages =
+        [run("제본소의 손해배상 책임은 "), replaced(1, by, "계약금액을", "계약금액의 두 배를"), run(" 한도로 한다.")];
+    contract(
+        &Version {
+            payment_days: "45일",
+            rebinding: "135,000",
+            footnote: "대금에는 부가가치세가 포함되어 있지 않다.",
+            header: "초안 2차",
+            photograph_level: 1,
+            damages: damages.concat(),
+            term,
+            confidentiality: "4",
+        },
+        &[styled("Heading2", "하자보수"), numbered(1, 1, "제본소는 인도 후 6개월 안에 발견된 하자를 무상으로 고친다.")],
+        ("", late),
+        "",
+    )
+    .comments(&format!(r#"<w:comment w:id="0" {by} w:initials="R">{}</w:comment>"#, paragraph("기간을 다시 확인할 것")))
+}
+
 fn main() {
     let dir = std::env::args_os().nth(1).expect("usage: write_demo DIR");
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir).expect("creating the output directory");
-    let late = numbered(1, 1, "지급이 늦으면 늦은 날마다 미지급액의 0.05퍼센트를 더한다.");
+    let one_year = run("계약기간은 서명한 날부터 1년으로 한다.");
     let v1 = contract(
         &Version {
             payment_days: "30일",
@@ -88,39 +129,18 @@ fn main() {
             header: "초안 1차",
             photograph_level: 2,
             damages: run("제본소의 손해배상 책임은 계약금액을 한도로 한다."),
+            term: one_year.clone(),
             confidentiality: "3",
         },
         &[],
-        (&late, ""),
+        (&late("0.05"), ""),
         &numbered(1, 1, "제본소는 도서관의 동의 없이 용역을 재위탁하지 않는다."),
     );
-    // The second version still carries one edit as a tracked change.
-    let by = r#"w:author="검토자" w:date="2026-03-09T09:00:00Z""#;
-    let damages = format!(
-        r#"{}<w:del w:id="1" {by}><w:r><w:delText>계약금액을</w:delText></w:r></w:del><w:ins w:id="2" {by}>{}</w:ins>{}"#,
-        run("제본소의 손해배상 책임은 "),
-        run("계약금액의 두 배를"),
-        run(" 한도로 한다.")
-    );
-    let v2 = contract(
-        &Version {
-            payment_days: "45일",
-            rebinding: "135,000",
-            footnote: "대금에는 부가가치세가 포함되어 있지 않다.",
-            header: "초안 2차",
-            photograph_level: 1,
-            damages,
-            confidentiality: "4",
-        },
-        &[styled("Heading2", "하자보수"), numbered(1, 1, "제본소는 인도 후 6개월 안에 발견된 하자를 무상으로 고친다.")],
-        ("", &late),
-        "",
-    )
-    .comments(&format!(
-        r#"<w:comment w:id="0" {by} w:initials="R">{}</w:comment>"#,
-        paragraph("기간을 다시 확인할 것")
-    ));
-    for (name, doc) in [("contract-v1.docx", v1), ("contract-v2.docx", v2)] {
+    let v2 = second(&late("0.05"), one_year);
+    let by = r#"w:author="상대방" w:date="2026-03-16T09:00:00Z""#;
+    let two_years = [run("계약기간은 서명한 날부터 "), replaced(3, by, "1년으로", "2년으로"), run(" 한다.")].concat();
+    let v3 = second(&late("0.03"), two_years);
+    for (name, doc) in [("contract-v1.docx", v1), ("contract-v2.docx", v2), ("contract-v3.docx", v3)] {
         std::fs::write(dir.join(name), doc.to_bytes()).expect("writing a contract");
     }
 }

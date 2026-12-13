@@ -49,6 +49,10 @@ const CACHE_FILE: &str = "release-check-v1.json";
 // traffic negligible even when many processes share one address.
 const REFRESH_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 const RETRY_COOLDOWN_SECONDS: u64 = 60 * 60;
+// How long another process's attempt may still be running: the budget below,
+// with room for a slow start. Until then its result is not missing, only
+// not in yet.
+const ATTEMPT_SECONDS: u64 = 5;
 // One budget for connecting, redirecting, and reading the manifest. A
 // comparison takes well under a second, so this is the most a check can add.
 const REFRESH_BUDGET: Duration = Duration::from_millis(1_500);
@@ -215,6 +219,10 @@ pub struct ReleaseCheck {
     age_seconds: Option<u64>,
     last_refresh_failed_at: Option<Timestamp>,
     problems: Vec<String>,
+    /// Another process began asking GitHub seconds ago, so what is missing
+    /// here may be about to arrive.
+    #[serde(skip)]
+    attempt_under_way: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +313,8 @@ pub fn incidental_advisory(files: &[PathBuf]) -> Option<Value> {
     run_check(&settings, Mode::Incidental, Timestamp::now()).advisory()
 }
 
-/// The report for `docdif version --check`; evidence problems are part of it.
+/// The report for `docdif version --check`, which asks GitHub whatever the
+/// cache holds; evidence problems are part of it.
 pub fn explicit_check() -> ReleaseCheck {
     run_check(&Settings::from_environment(), Mode::Explicit, Timestamp::now())
 }
@@ -330,7 +339,7 @@ fn run_check(settings: &Settings, mode: Mode, now: Timestamp) -> ReleaseCheck {
             })
         })
         .unwrap_or_default();
-    if refresh_due(&record, now) {
+    if mode == Mode::Explicit || refresh_due(&record, now) {
         // Record the attempt before any network work. It doubles as the
         // failure cooldown if this process dies mid-refresh and proves the
         // cache persists: incidental checks refresh only then, so a missing,
@@ -350,7 +359,16 @@ fn run_check(settings: &Settings, mode: Mode, now: Timestamp) -> ReleaseCheck {
             return report(Some(&record), now, problems);
         }
     }
-    report(Some(&record), now, problems)
+    let attempted = record.last_failure_at.filter(|attempt| within(*attempt, now, RETRY_COOLDOWN_SECONDS));
+    if let (None, Some(attempt)) = (&record.evidence, attempted) {
+        problems.push(format!(
+            "The last request, at {}, got no usable answer; a comparison asks again an hour after it, and `docdif version --check` at once.",
+            String::from(attempt)
+        ));
+    }
+    let mut check = report(Some(&record), now, problems);
+    check.attempt_under_way = attempted.is_some_and(|attempt| within(attempt, now, ATTEMPT_SECONDS));
+    check
 }
 
 fn refresh(
@@ -442,6 +460,7 @@ fn report(record: Option<&CacheRecord>, now: Timestamp, problems: Vec<String>) -
             .map(|evidence| now.0 - evidence.observed_at.0),
         last_refresh_failed_at: record.and_then(|record| record.last_failure_at),
         problems,
+        attempt_under_way: false,
     }
 }
 
@@ -499,6 +518,7 @@ impl ReleaseCheck {
                     cargo_install(latest)
                 ),
             ),
+            _ if self.attempt_under_way && self.freshness != Freshness::Fresh => return None,
             // Evidence problems carry the cause and next step, such as
             // setting DOCDIF_CACHE_DIR.
             _ if self.freshness == Freshness::Stale => {
@@ -564,7 +584,8 @@ fn fetch_evidence(url: &str, https_only: bool, now: Timestamp) -> Result<Evidenc
 /// GETs the manifest, following GitHub's redirect to its asset host;
 /// `None` when it answers 404. The request says nothing but docdif's
 /// version. Only a debug build's local test origin passes
-/// `https_only: false`.
+/// `https_only: false`, and it is asked directly: through a proxy the
+/// request would leave the machine.
 fn fetch_manifest(url: &str, https_only: bool) -> Result<Option<Vec<u8>>, String> {
     let tls = ureq::tls::TlsConfig::builder()
         // The operating system's trust store, so TLS-inspecting proxies
@@ -572,6 +593,7 @@ fn fetch_manifest(url: &str, https_only: bool) -> Result<Option<Vec<u8>>, String
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     let agent = ureq::Agent::config_builder()
+        .proxy(if https_only { ureq::Proxy::try_from_env() } else { None })
         .user_agent(concat!("docdif/", env!("CARGO_PKG_VERSION")))
         // Never follow a redirect off TLS.
         .https_only(https_only)

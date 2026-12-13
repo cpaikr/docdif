@@ -56,8 +56,9 @@
 ## Release
 
 - `.github/workflows/release.yml` builds and publishes the Windows x64
-  archive when `sjunepark` (the maintainer) pushes a `v*` tag matching the
-  workspace version in `Cargo.toml`, the version authority. Never push a
+  archive when `sjunepark` (the maintainer) pushes a tag
+  `v<major>.<minor>.<patch>`, for a commit on `main`, matching the workspace
+  version in `Cargo.toml`, the version authority. Never push a
   tag, create a release, or run that workflow as part of ordinary work.
 - To release: set the version in `Cargo.toml` (v0.0.1 is already set), run
   `cargo update --workspace` so `Cargo.lock` carries it, commit both to

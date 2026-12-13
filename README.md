@@ -69,15 +69,12 @@ has the details and examples.
 
 ### Update checks
 
-A `compare` that prints JSON asks GitHub for the latest release when its
-cached answer is a day old (a failed request is retried after an hour) and,
-when it has something to report, such as a newer release, adds an
-`advisories` list to the envelope. The result and exit status never change.
-The request goes to `github.com` and its release asset host, says nothing
-but docdif's version, and takes at most 1.5 seconds; the answer is cached
-under the user cache directory (`%LOCALAPPDATA%\docdif\cache` on Windows;
-`DOCDIF_CACHE_DIR` overrides it). Set `DOCDIF_NO_UPDATE_CHECK=1` to turn
-checks off. docdif never updates itself.
+A `compare` that prints JSON asks GitHub for the latest release, at most
+once a day, and when it has something to report, such as a newer release,
+adds an `advisories` list to the envelope. The result and exit status never
+change, and docdif never updates itself. Set `DOCDIF_NO_UPDATE_CHECK=1` to
+turn checks off. What is contacted, sent, and cached:
+["Network use"](skills/docdif/references/installation.md#network-use).
 
 ### Files
 

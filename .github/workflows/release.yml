@@ -1,7 +1,8 @@
 name: Release
 
-# Publishing is deliberate: a maintainer pushes a `v*` tag whose version
-# matches Cargo.toml. Ordinary work never pushes tags.
+# Publishing is deliberate: a maintainer pushes a `v<major>.<minor>.<patch>`
+# tag for a commit on main whose version matches Cargo.toml. Ordinary work
+# never pushes tags.
 on:
   push:
     tags: ['v*']
@@ -19,33 +20,56 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.88.0
       TARGET: x86_64-pc-windows-msvc
+      DOCDIF_NO_UPDATE_CHECK: '1'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          fetch-depth: 0 # main's history, for the next step
+      - name: The tag is a stable release of main
+        shell: bash
+        # GitHub serves the newest published release to every update check,
+        # and docdif accepts only plain versions there: a prerelease would
+        # break them all.
+        run: |
+          number='(0|[1-9][0-9]*)'
+          if ! [[ $GITHUB_REF_NAME =~ ^v$number\.$number\.$number$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not v<major>.<minor>.<patch>"; exit 1
+          fi
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Cargo.toml says $version, not $GITHUB_REF_NAME"; exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"; exit 1
+          fi
       - name: Set up Rust 1.88
         shell: bash
         run: rustup toolchain install 1.88.0 --profile minimal --target "$TARGET"
-      - name: Tag matches the workspace version
+      - name: Test
         shell: bash
-        run: |
-          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-          test "v$version" = "$GITHUB_REF_NAME"
+        run: cargo test --workspace --locked
       - name: Build
         shell: bash
+        # The C runtime is linked in, so docdif.exe runs on a Windows
+        # without the Visual C++ redistributable.
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked --target "$TARGET" -p docdif-cli
       - name: Smoke test
         shell: bash
         # The version users will see, and a comparison of a Word-saved
         # document with itself as it was before its tracked changes.
-        env:
-          DOCDIF_NO_UPDATE_CHECK: '1'
         run: |
           exe=./target/$TARGET/release/docdif.exe
           test "$("$exe" --version)" = "docdif ${GITHUB_REF_NAME#v}"
           doc=fixtures/word/word-tracked.docx
           "$exe" compare "$doc" "$doc" --base-revisions reject --format html -o "$RUNNER_TEMP/report.html"
           grep -q '^<!doctype html>' "$RUNNER_TEMP/report.html"
+          # An import names its DLL in plain ASCII.
+          if grep -aoiE '(vcruntime|msvcp)[0-9a-z_]*\.dll' "$exe"; then
+            echo "::error::docdif.exe needs the Visual C++ redistributable"; exit 1
+          fi
       - name: Package
         shell: bash
         run: |
@@ -88,9 +112,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        # A draft first, published once every asset is attached, so the
-        # latest release never lacks its manifest or an archive it lists.
+        # Given assets, gh creates a draft, uploads them, and then publishes
+        # that same draft, so the latest release never lacks its manifest or
+        # an archive it lists. A failure deletes the draft. A re-run makes
+        # its own, and fails if the tag's release is already published.
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
             docdif-*.zip release-manifest.json
-          gh release edit "$GITHUB_REF_NAME" --draft=false

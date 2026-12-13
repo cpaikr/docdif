@@ -103,12 +103,25 @@ impl Fixture {
             .current_dir(&self.directory)
             .env("DOCDIF_RELEASE_ORIGIN", &self.origin)
             .env("DOCDIF_CACHE_DIR", self.cache_directory())
+            // The local origin is asked directly, whatever proxy the
+            // machine uses; nothing listens on this one.
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .env_remove("DOCDIF_NO_UPDATE_CHECK");
         command
     }
 
     fn compare(&self) -> Command {
         self.command(&["compare", "a.docx", "b.docx"])
+    }
+
+    /// Puts the cached attempt a minute back, past the time in which it
+    /// could be another process's still running.
+    fn age_last_failure(&self) {
+        let mut cache: Value = serde_json::from_slice(&std::fs::read(self.cache_file()).unwrap()).unwrap();
+        cache["lastFailureAt"] = json!(seconds_ago(60));
+        std::fs::write(self.cache_file(), cache.to_string()).unwrap();
     }
 
     fn requests(&self) -> usize {
@@ -189,6 +202,11 @@ const ARCHIVE_TARGET: &str = "x86_64-pc-windows-msvc";
 /// This build's archive target, or `None` where docdif builds from source.
 fn target() -> Option<&'static str> {
     cfg!(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")).then_some(ARCHIVE_TARGET)
+}
+
+fn seconds_ago(seconds: u64) -> String {
+    let then = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    humantime::format_rfc3339_seconds(then).to_string()
 }
 
 fn newer_version() -> String {
@@ -326,7 +344,10 @@ fn missing_latest_manifest_means_no_stable_release() {
     let check = &report["result"]["releaseCheck"];
     assert_eq!(check["comparison"], "no_stable_release");
     assert_eq!(check["freshness"], "fresh");
-    assert_eq!(fixture.requests(), 1, "cached absence is not refetched");
+    assert_eq!(fixture.requests(), 2, "an explicit check asks whatever the cache holds");
+    let value = success(&fixture.compare().output().unwrap());
+    assert!(value.get("advisories").is_none(), "{value}");
+    assert_eq!(fixture.requests(), 2, "a comparison does not refetch cached absence");
 }
 
 #[test]
@@ -352,9 +373,68 @@ fn failed_refresh_keeps_stale_evidence_and_waits_for_the_cooldown() {
     assert!(advisory["check"]["problems"][0].as_str().unwrap().contains("503"));
     assert_eq!(fixture.requests(), 1);
 
+    fixture.age_last_failure();
     let again = success(&fixture.compare().output().unwrap());
     assert_eq!(again["advisories"][0]["code"], "update_check_stale");
     assert_eq!(fixture.requests(), 1, "retry waits for the cooldown");
+}
+
+#[test]
+fn an_explicit_check_asks_during_the_cooldown_and_a_comparison_says_why_it_does_not() {
+    let fixture = Fixture::new();
+    fixture.set_releases(Releases::Status(503));
+    let failed = success(&fixture.compare().output().unwrap());
+    assert_eq!(failed["advisories"][0]["code"], "update_check_unavailable");
+    // Seconds after an attempt its answer may still be on the way.
+    let quiet = success(&fixture.compare().output().unwrap());
+    assert!(quiet.get("advisories").is_none(), "{quiet}");
+    fixture.age_last_failure();
+    let waiting = success(&fixture.compare().output().unwrap());
+    assert_eq!(waiting["advisories"][0]["code"], "update_check_unavailable");
+    let check = &waiting["advisories"][0]["check"];
+    assert!(check["comparison"].is_null());
+    assert!(check["problems"][0].as_str().unwrap().contains("got no usable answer"), "{check}");
+    assert_eq!(fixture.requests(), 1, "a comparison waits for the cooldown");
+
+    let report = success(&fixture.command(&["version", "--check"]).output().unwrap());
+    let check = &report["result"]["releaseCheck"];
+    assert!(check["comparison"].is_null());
+    assert!(check["problems"][0].as_str().unwrap().contains("HTTP 503"), "{check}");
+    assert_eq!(fixture.requests(), 2);
+
+    fixture.set_releases(Releases::Manifest(manifest(CURRENT, ARCHIVE_TARGET)));
+    let report = success(&fixture.command(&["version", "--check"]).output().unwrap());
+    assert_eq!(report["result"]["releaseCheck"]["comparison"], "equal");
+    assert_eq!(fixture.requests(), 3);
+}
+
+#[test]
+fn an_explicit_check_without_an_answer_falls_back_on_the_cached_one() {
+    let fixture = Fixture::new();
+    fixture.set_releases(Releases::Manifest(manifest(CURRENT, ARCHIVE_TARGET)));
+    success(&fixture.compare().output().unwrap());
+    fixture.set_releases(Releases::Status(503));
+    let report = success(&fixture.command(&["version", "--check"]).output().unwrap());
+    let check = &report["result"]["releaseCheck"];
+    assert_eq!((&check["comparison"], &check["freshness"]), (&json!("equal"), &json!("fresh")));
+    assert!(check["problems"][0].as_str().unwrap().contains("HTTP 503"), "{check}");
+    assert!(check["lastRefreshFailedAt"].is_string());
+}
+
+/// A real check goes through the proxy the environment names. The proxy
+/// here is the local fixture, which refuses the tunnel, so github.com is
+/// never reached; it also shows what a proxy is told.
+#[test]
+fn a_real_check_uses_the_proxy_the_environment_names() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(&["version", "--check"]);
+    let output = command.env_remove("DOCDIF_RELEASE_ORIGIN").env("ALL_PROXY", &fixture.origin).output().unwrap();
+    let check = &success(&output)["result"]["releaseCheck"];
+    assert!(check["comparison"].is_null());
+    assert!(check["problems"][0].as_str().unwrap().contains("request failed"), "{check}");
+    let heads = fixture.heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1);
+    assert!(heads[0].starts_with("CONNECT github.com:443 HTTP/1.1\r\n"), "{}", heads[0]);
 }
 
 #[test]

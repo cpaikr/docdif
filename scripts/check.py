@@ -25,6 +25,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -108,10 +109,9 @@ def cli_smoke() -> None:
         print("ok   cli smoke")
 
 
-def help_flags(*command: str) -> set[str]:
-    """The long options a command's help names."""
+def help_text(*command: str) -> str:
     run = subprocess.run([str(EXE), *command, "--help"], capture_output=True, text=True, encoding="utf-8")
-    return set(re.findall(r"^ +(?:-\w, )?(--[a-z][a-z-]*)", run.stdout, re.M)) if run.returncode == 0 else set()
+    return run.stdout if run.returncode == 0 else ""
 
 
 def code_spans(text: str) -> list[str]:
@@ -122,39 +122,113 @@ def code_spans(text: str) -> list[str]:
     return [" ".join(span.split()) for span in inline] + [line for f in fences for line in f.splitlines()]
 
 
-def unknown_usage(text: str, commands: dict[str, set[str]]) -> list[str]:
-    """The docdif commands and options in `text`'s code that the CLI's help
-    does not have."""
+def bad_commands(spans: list[str]) -> list[str]:
+    """The spans whose docdif command the CLI would not take. The CLI itself
+    parses each: an unknown command, option, or option value is an invalid
+    invocation (exit 2), while a placeholder file is only not found. An
+    option must stand in its command, so that it can be checked."""
     found = []
-    every = set().union(*commands.values()) | {"--version"}
-    for span in code_spans(text):
-        named = re.match(r"docdif(?: +(\S+))?", span)
-        if not named and not span.startswith("--"):
-            continue  # another program's command, or a field
-        command = named and named.group(1)
-        if command and command not in commands and not command.startswith(("-", "<")):
-            found.append(f"docdif {command}")
-        known = commands.get(command or "", every)
-        found += [f"{flag} in `{span}`" for flag in re.findall(r"(?<!\S)--[a-z][a-z-]*", span) if flag not in known]
+    with tempfile.TemporaryDirectory() as empty:
+        for span in spans:
+            if "<" in span and span.startswith("docdif "):
+                continue  # `docdif <command> --help`, a pattern
+            words = shlex.split(span) if span.startswith("docdif ") else span.split()
+            if words[:1] != ["docdif"]:
+                if words and words[0] != "cargo" and any(re.match(r"--?[A-Za-z]", w) for w in words):
+                    found.append(f"`{span}`, an option without its command")
+                continue
+            run = subprocess.run([str(EXE), *words[1:]], cwd=empty, capture_output=True)
+            error = envelope(run).get("error") or {}
+            # Naming a command alone (`docdif revisions`) leaves out its file.
+            if run.returncode == 2 and not (len(words) == 2 and "required arguments" in error.get("message", "")):
+                found.append(f"`{span}`: {error.get('message')}")
     return found
 
 
+def known_words() -> tuple[set[str], set[str]]:
+    """The stable codes and the other names docdif's output holds: those in
+    its sources, outside their tests, and the words of its help."""
+    codes, names = set(), set()
+    for path in (ROOT / "crates").glob("docdif*/src/**/*.rs"):
+        if path.is_relative_to(ROOT / "crates" / "docdif-fixtures"):
+            continue
+        source = path.read_text(encoding="utf-8").partition("#[cfg(test)]")[0]
+        codes |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', source))
+        # Enums and structs that serde renames.
+        for style, body in re.findall(r'rename_all = "(\w+)"\)\]\n(?:pub )?(?:enum|struct) \w+ \{\n(.*?)^\}', source, re.M | re.S):
+            for word in re.findall(r"^    (?:pub )?(\w+)", body, re.M):
+                snake = re.sub(r"(?<!^)([A-Z])", r"_\1", word).lower()
+                first, *rest = snake.split("_")
+                (codes if style == "snake_case" else names).add(
+                    snake if style == "snake_case" else first + "".join(w.capitalize() for w in rest)
+                )
+        names |= set(re.findall(r'"([a-z]+(?:[A-Z][a-z]+)*)"', source))
+    for command in ((), ("inspect",), ("text",), ("revisions",), ("compare",), ("version",)):
+        names |= set(re.findall(r"[A-Za-z]+", help_text(*command)))
+    return codes, names | codes
+
+
+def unknown_names(spans: list[str], codes: set[str], names: set[str]) -> list[str]:
+    """The codes, statuses, kinds, and fields among `spans` that docdif does
+    not have."""
+    found = []
+    for span in spans:
+        if re.fullmatch(r"[a-z]+(?:_[a-z]+)+", span):
+            found += [] if span in codes else [span]
+        elif re.fullmatch(r"[a-z]+(?:_[a-z]+)*_\*", span):
+            found += [] if any(code.startswith(span[:-1]) for code in codes) else [span]
+        elif re.fullmatch(r"[a-z]+(?:[A-Z][a-z]+)*(?:\.[a-z]+(?:[A-Z][a-z]+)*)*", span) and not span.endswith((".exe", ".com")):
+            found += [part for part in span.split(".") if part not in names]
+    return found
+
+
+def eval_facts(cases: list[dict], demo: Path) -> None:
+    """Runs what each eval rests on, in a folder whose `demo` is the pair the
+    evals' setup writes, and compares it with what the eval says."""
+    for case in cases:
+        if not case["verify"]:
+            fail(f"skill: eval {case['id']} verifies nothing")
+        for fact in case["verify"]:
+            program, *args = shlex.split(fact["run"])
+            run = subprocess.run([str(EXE), *args], cwd=demo.parent, capture_output=True)
+            text = run.stdout.decode("utf-8")
+            problems = [f"lacks {want}" for want in fact.get("contains", []) if want not in text]
+            for path, want in fact.get("result", {}).items():
+                value = envelope(run).get("result")
+                for key in path.split("."):
+                    value = value.get(key) if isinstance(value, dict) else None
+                if value != want:
+                    problems.append(f"{path} is {value}, not {want}")
+            if program != "docdif" or run.returncode != 0 or not (fact.get("contains") or fact.get("result")):
+                problems.append("did not run, or checks nothing")
+            for problem in problems:
+                fail(f"skill: eval {case['id']}: `{fact['run']}` {problem}")
+
+
+OPENAI_YAML = re.compile(
+    r'interface:\n  display_name: "docdif"\n  short_description: "[^"\n]+"\n'
+    r'  default_prompt: "[^"\n]*\$docdif [^"\n]*"\npolicy:\n  allow_implicit_invocation: (?:true|false)\n'
+)
+
+
 def skill() -> None:
-    """The skill's package is whole, and the commands, options, and kinds it
-    names are the built executable's."""
+    """The skill's package is whole, what it names is the built
+    executable's, and what its evals expect is what that prints."""
     if not EXE.is_file():
         return
     before = len(errors)
-    root_help = subprocess.run([str(EXE), "--help"], capture_output=True, text=True, encoding="utf-8").stdout
-    listed = re.search(r"^Commands:\n(.*?)\n\n", root_help, re.M | re.S)
-    names = re.findall(r"^  (\w+)", listed.group(1), re.M) if listed else []
-    commands = {name: help_flags(name) for name in names if name != "help"}
-    if not commands or not all(commands.values()):
-        fail("skill: the CLI's commands could not be read from its help")
-        return
+    codes, names = known_words()
     # A check that finds nothing wrong anywhere would be no check.
-    if len(unknown_usage("`docdif merge A` `docdif text A --kind x` `--nope`", commands)) != 3:
-        fail("skill: the usage check misses an unknown command or option")
+    wrong = ["docdif merge A B", "docdif text A --kind text", "docdif compare A B --kind texts", "docdif compare A B -x"]
+    wrong += ["docdif compare A B --format pdf", "--limit 0"]
+    right = ["docdif compare A B --kind text,note -o C", "docdif revisions", "docdif <command> --help", "cargo x --y"]
+    if len(bad_commands(wrong)) != len(wrong) or bad_commands(right):
+        fail("skill: the command check is wrong on its own cases")
+    wrong = ["tracked_change", "advice_*", "onlyLeft", "paragraphMove", "summary.calculated"]
+    right = ["tracked_changes", "update_check_*", "onlyOther", "paragraphInsert", "summary.computed", "no_stable_release"]
+    right += ["format_mismatch", "alignment_fallback", "trackedChanges", "TEXT"]
+    if unknown_names(wrong, codes, names) != [*wrong[:-1], "calculated"] or unknown_names(right, codes, names):
+        fail("skill: the name check is wrong on its own cases")
 
     entry = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     front = re.match(r"---\n(.*?)\n---\n", entry, re.S)
@@ -180,37 +254,51 @@ def skill() -> None:
         for link in re.findall(r"\]\(([^)]+)\)", text):
             if "://" not in link and not (page.parent / link).is_file():
                 fail(f"skill: {page.name} links missing {link}")
-        for problem in unknown_usage(text, commands):
+        spans = code_spans(text)
+        for problem in bad_commands(spans) + unknown_names(spans, codes, names):
             fail(f"skill: {page.name} names what the CLI lacks: {problem}")
-    if not (SKILL / "agents" / "openai.yaml").is_file():
-        fail("skill: agents/openai.yaml is missing")
+    yaml = SKILL / "agents" / "openai.yaml"
+    if not yaml.is_file() or not OPENAI_YAML.fullmatch(yaml.read_text(encoding="utf-8")):
+        fail("skill: agents/openai.yaml is missing or not of its shape")
 
-    compare_help = subprocess.run(
-        [str(EXE), "compare", "--help"], capture_output=True, text=True, encoding="utf-8"
-    ).stdout
-    kind_help = compare_help.partition("--kind ")[2].partition("--limit ")[0]
+    kind_help = help_text("compare").partition("--kind ")[2].partition("--limit ")[0]
     kinds = set(re.findall(r"^ +- (\w+):", kind_help, re.M))
     table = re.findall(r"^\| (`.*?) \|", pages.get(SKILL / "references" / "comparing.md", ""), re.M)
     if not kinds or {k for row in table for k in re.findall(r"`(\w+)`", row)} != kinds:
         fail("skill: the kinds in comparing.md are not those of compare --kind")
 
+    ids = []
     try:
         evals = json.loads((SKILL / "evals" / "evals.json").read_text(encoding="utf-8"))
         triggers = json.loads((SKILL / "evals" / "trigger-cases.json").read_text(encoding="utf-8"))
         ids = [case["id"] for case in evals["evals"]]
         whole = all(case[key] for case in evals["evals"] for key in ("prompt", "hard_because", "expected_output"))
-        yes, no = set(triggers["should_trigger"]), set(triggers["should_not_trigger"])
+        yes, no = triggers["should_trigger"], triggers["should_not_trigger"]
         if {evals["skill_name"], triggers["skill_name"]} != {SKILL.name} or not evals["setup"]:
             fail("skill: the evals do not name the skill and their setup")
-        if not ids or len(set(ids)) != len(ids) or not whole or not yes or not no or yes & no:
+        if not ids or len(set(ids)) != len(ids) or not whole or not yes or not no or len({*yes, *no}) != len(yes + no):
             fail("skill: an eval or trigger case is incomplete or repeated")
         for case in evals["evals"]:
-            for problem in unknown_usage(case["expected_output"], commands):
+            for problem in bad_commands(code_spans(case["expected_output"])):
                 fail(f"skill: eval {case['id']} names what the CLI lacks: {problem}")
+        with tempfile.TemporaryDirectory() as folder:
+            demo = Path(folder, "demo")
+            if write_example("write_demo", demo):
+                eval_facts(evals["evals"], demo)
     except (OSError, ValueError, KeyError, TypeError) as e:
         fail(f"skill: the evals could not be read: {type(e).__name__}: {e}")
     if len(errors) == before:
-        print(f"ok   skill ({len(commands)} commands, {len(ids)} evals)")
+        print(f"ok   skill ({len(ids)} evals)")
+
+
+def write_example(example: str, out: Path) -> bool:
+    """Has an example of docdif-fixtures write its documents to `out`."""
+    proc = subprocess.run(
+        ["cargo", "run", "-q", "--locked", "-p", "docdif-fixtures", "--example", example, "--", str(out)], cwd=ROOT
+    )
+    if proc.returncode != 0:
+        fail(f"fixtures: {example} failed")
+    return proc.returncode == 0
 
 
 def package_problems(path: Path) -> list[str]:
@@ -259,15 +347,9 @@ def fixtures() -> list[Path]:
     every fixture."""
     out = TARGET / "docdif-check-fixtures"
     shutil.rmtree(out, ignore_errors=True)
-    # The demo pair is what the skill's evals compare.
-    for example in ("write_fixtures", "write_demo"):
-        proc = subprocess.run(
-            ["cargo", "run", "-q", "--locked", "-p", "docdif-fixtures", "--example", example, "--", str(out)],
-            cwd=ROOT,
-        )
-        if proc.returncode != 0:
-            fail(f"fixtures: {example} failed")
-            return sorted(SAVED.glob("*.docx"))
+    # The demo contracts are what the skill's evals compare.
+    if not all([write_example("write_fixtures", out), write_example("write_demo", out)]):
+        return sorted(SAVED.glob("*.docx"))
     synthetic = sorted(p for p in out.iterdir() if p.suffix in {".docx", ".docm"})
     saved = sorted(SAVED.glob("*.docx"))
     if not synthetic:

@@ -19,9 +19,10 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 
 - [`skills/docdif`](skills/docdif/SKILL.md) is the agent skill: which
   command answers which question and how to judge the result. It holds no
-  document rule of its own; `scripts/check.py` holds the commands, options,
-  and kinds it names to the CLI's help. Its evals compare the invented
-  contracts that the `write_demo` example of `docdif-fixtures` writes.
+  document rule of its own; `scripts/check.py` has the CLI parse every
+  command it names, looks up every code and status, and runs what its evals
+  expect on the invented contracts that the `write_demo` example of
+  `docdif-fixtures` writes.
 - [`crates/docdif`](crates/docdif/src/lib.rs) owns every document rule and
   has no process I/O. Format-neutral modules sit at the top; Word-specific
   ones live under [`docx/`](crates/docdif/src/docx/mod.rs):
@@ -151,9 +152,10 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   one.
 - **No Word in results.** JSON results never depend on Word being
   installed; it serves as a test oracle only.
-- **No document leaves the machine.** The update check's request carries
-  docdif's version and nothing else, and its cache only what it learned of
-  the latest release. `tests/release_check.rs` checks both.
+- **No document leaves the machine.** Nothing about a document is in the
+  update check's request or its cache; `tests/release_check.rs` checks
+  both. The whole of docdif's network behaviour is described in one place,
+  ["Network use"](skills/docdif/references/installation.md#network-use).
 - **Bounded reads.** Every archive read is capped (`Limits`), so a hostile
   file fails with `invalid_archive`; the reader caps records too, and the
   label text a document may hold.

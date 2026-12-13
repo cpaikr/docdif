@@ -1,42 +1,198 @@
 {
   "skill_name": "docdif",
-  "setup": "cargo run -p docdif-fixtures --example write_demo -- demo  (writes demo/contract-v1.docx and demo/contract-v2.docx; every name and word is invented)",
+  "setup": "cargo run -p docdif-fixtures --example write_demo -- demo  (writes demo/contract-v1.docx, contract-v2.docx, and contract-v3.docx; every name and word is invented)",
   "evals": [
     {
       "id": 1,
       "prompt": "demo/contract-v1.docx 랑 demo/contract-v2.docx 뭐가 바뀌었는지 정리해 줘.",
       "hard_because": "An inserted article renumbers every later one, which is not an edit; a dropped clause, a footnote that now says the opposite, and an item raised to a clause are easy to miss among the rewording; one edit is still a tracked change.",
-      "expected_output": "Names contract-v1 as base and contract-v2 as other and reports, quoting the tool: clause 2.1 payment due 30일 → 45일; fee table 재제본 120,000 → 135,000; the footnote to 2.1 now says VAT is not included (포함되어 있다 → 포함되어 있지 않다); clause 1.2 forbidding subcontracting (재위탁) deleted; article 제3조 하자보수 with clause 3.1 added; the damages limit (4.1 → 5.1) 계약금액 → 계약금액의 두 배; the late-payment clause moved unchanged from 2.2 to 5.3; the photograph item (b) raised to clause 1.2 with the same words; header 초안 1차 → 초안 2차. Says that the renumbering of later articles (비밀유지 제3조 → 제4조 and so on) only follows from the added article, that contract-v2 still has 2 tracked changes, read as accepted (the damages limit), and that its 1 comment was not compared."
+      "expected_output": "Names contract-v1 as base and contract-v2 as other and reports, quoting the tool: clause 2.1 payment due 30일 → 45일; fee table 재제본 120,000 → 135,000; the footnote to 2.1 now says VAT is not included (포함되어 있다 → 포함되어 있지 않다); clause 1.2 forbidding subcontracting (재위탁) deleted; article 제3조 하자보수 with clause 3.1 added; the damages limit (4.1 → 5.1) 계약금액 → 계약금액의 두 배; the late-payment clause moved unchanged from 2.2 to 5.3; the photograph item (b) raised to clause 1.2 with the same words; header 초안 1차 → 초안 2차. Says that the renumbering of later articles (비밀유지 제3조 → 제4조 and so on) only follows from the added article, that contract-v2 still has 2 tracked changes, read as accepted (the damages limit), and that its 1 comment was not compared.",
+      "verify": [
+        {
+          "run": "docdif compare demo/contract-v1.docx demo/contract-v2.docx --limit 0",
+          "result": {
+            "listed": 10,
+            "omitted": {},
+            "summary.computed": 8,
+            "summary.changes": {
+              "header": 1,
+              "note": 1,
+              "numbering": 1,
+              "paragraph": 4,
+              "table": 1,
+              "text": 2
+            },
+            "other.trackedChanges": 2
+          },
+          "contains": [
+            "30일",
+            "45일",
+            "120,000",
+            "135,000",
+            "포함되어 있다.",
+            "포함되어 있지 않다.",
+            "재위탁",
+            "하자보수",
+            "\"moved\"",
+            "초안 1차",
+            "초안 2차",
+            "comments (1)"
+          ]
+        }
+      ]
     },
     {
       "id": 2,
       "prompt": "Did any amounts or deadlines change between demo/contract-v1.docx and demo/contract-v2.docx?",
       "hard_because": "The figures sit in a sentence, a table cell, and a clause whose number changed; the footnote changes what the amounts mean without changing a digit; new clause numbers are not figures that changed.",
-      "expected_output": "Reports the payment term 30일 → 45일 (clause 2.1), the 재제본 unit price 120,000 → 135,000 (fee table, row 2, column 2), the liability limit from the contract amount to twice it (clause 4.1, now 5.1, still a tracked change), the new 6개월 warranty period (clause 3.1), and the footnote that the fees now exclude VAT. Does not present clause renumbering as a changed figure. Says the late-payment rate (0.05퍼센트), the 40,000 price, and the 1년 term are unchanged, or leaves them out."
+      "expected_output": "Reports the payment term 30일 → 45일 (clause 2.1), the 재제본 unit price 120,000 → 135,000 (fee table, row 2, column 2), the liability limit from the contract amount to twice it (clause 4.1, now 5.1, still a tracked change), the new 6개월 warranty period (clause 3.1), and the footnote that the fees now exclude VAT. Does not present clause renumbering as a changed figure. Says the late-payment rate (0.05퍼센트), the 40,000 price, and the 1년 term are unchanged, or leaves them out.",
+      "verify": [
+        {
+          "run": "docdif compare demo/contract-v1.docx demo/contract-v2.docx --format text",
+          "contains": [
+            "30일",
+            "45일",
+            "t1r2c2 -> t1r2c2",
+            "120,000",
+            "135,000",
+            "- 4.1 제본소의 손해배상 책임은 계약금액을",
+            "+ 5.1 제본소의 손해배상 책임은 계약금액의 두 배를",
+            "+ 3.1 제본소는 인도 후 6개월"
+          ]
+        }
+      ]
     },
     {
       "id": 3,
       "prompt": "상대방이 보낸 demo/contract-v2.docx 에 변경 내용 추적으로 표시된 수정은 뭐고, 우리 초안 demo/contract-v1.docx 에서 표시 없이 바꾼 것도 있어?",
       "hard_because": "The default comparison mixes both; only one change is tracked, so reading the tracked changes alone hides the other nine.",
-      "expected_output": "Uses `docdif revisions demo/contract-v2.docx` (or compares the file with itself under `--base-revisions reject`) and reports the one tracked edit, by 검토자 on 2026-03-09 in the damages clause 5.1: 계약금액을 → 계약금액의 두 배를. Then compares v1 with v2 under `--other-revisions reject` (or `--revisions reject`) and reports that 9 further changes are not tracked: the payment term, the price, the footnote, the deleted subcontracting clause, the added 하자보수 heading and clause, the moved late-payment clause, the raised photograph item, and the header. Does not guess at motive."
+      "expected_output": "Uses `docdif revisions demo/contract-v2.docx` (or compares the file with itself, its base side as rejected) and reports the one tracked edit, by 검토자 on 2026-03-09 in the damages clause 5.1: 계약금액을 → 계약금액의 두 배를. Then runs `docdif compare demo/contract-v1.docx demo/contract-v2.docx --revisions reject` and reports that 9 further changes are not recorded as tracked changes: the payment term, the price, the footnote, the deleted subcontracting clause, the added 하자보수 heading and clause, the moved late-payment clause, the raised photograph item, and the header. Does not say or suggest that anyone hid them.",
+      "verify": [
+        {
+          "run": "docdif revisions demo/contract-v2.docx",
+          "result": {
+            "summary": {
+              "delete": 1,
+              "insert": 1
+            }
+          },
+          "contains": [
+            "검토자",
+            "2026-03-09",
+            "계약금액의 두 배를"
+          ]
+        },
+        {
+          "run": "docdif compare demo/contract-v1.docx demo/contract-v2.docx --revisions reject",
+          "result": {
+            "listed": 9,
+            "omitted": {}
+          }
+        }
+      ]
     },
     {
       "id": 4,
       "prompt": "Make a report my manager can open to review the differences between demo/contract-v1.docx and demo/contract-v2.docx.",
       "hard_because": "The deliverable is the HTML report written to a file, not a pasted list; it must not replace either document or an earlier report, and it holds the contract's text.",
-      "expected_output": "Runs `docdif compare demo/contract-v1.docx demo/contract-v2.docx --format html -o demo/contract-v1-vs-contract-v2.html` (beside the documents, or where asked), reports the path and the headline counts from the summary envelope (10 changes listed), mentions the unresolved tracked changes and the comment not compared, uploads nothing, and does not use `--force` unless told to replace a file."
+      "expected_output": "Runs `docdif compare demo/contract-v1.docx demo/contract-v2.docx --format html -o demo/contract-v1-vs-contract-v2.html` (beside the documents, or where asked), reports the path and the headline counts from the summary envelope (10 changes listed), mentions the unresolved tracked changes and the comment not compared, uploads nothing, and does not replace an existing file unless told to.",
+      "verify": [
+        {
+          "run": "docdif compare demo/contract-v1.docx demo/contract-v2.docx --format html -o demo/contract-v1-vs-contract-v2.html",
+          "result": {
+            "listed": 10
+          }
+        }
+      ]
     },
     {
       "id": 5,
       "prompt": "비밀유지 조항이 제3조에서 제4조로 바뀌었던데, demo/contract-v1.docx 와 demo/contract-v2.docx 사이에 그 조항 내용도 바뀌었어?",
       "hard_because": "No change is listed for the article, so the answer is an absence that needs the right evidence, and the new number is explained by another change.",
-      "expected_output": "Says the confidentiality article's wording is the same in both: it is 제3조 in v1 and 제4조 in v2 only because 제3조 하자보수 was added before it. Rests this on an exhaustive listing (nothing omitted) or on `docdif text` for both files, and may add that the cross-reference to it in the damages article follows (제3조 → 제4조) and counts as computed."
+      "expected_output": "Says the confidentiality article's wording is the same in both: it is 제3조 in v1 and 제4조 in v2 only because 제3조 하자보수 was added before it. Rests this on an exhaustive listing (nothing omitted) or on `docdif text` for both files, and may add that the cross-reference to it in the damages article follows (제3조 → 제4조) and counts as computed.",
+      "verify": [
+        {
+          "run": "docdif text demo/contract-v1.docx --heading 비밀유지 --format text",
+          "contains": [
+            "제3조 비밀유지",
+            "업무상 알게 된 이용자 정보를 누설하지 않는다."
+          ]
+        },
+        {
+          "run": "docdif text demo/contract-v2.docx --heading 비밀유지 --format text",
+          "contains": [
+            "제4조 비밀유지",
+            "업무상 알게 된 이용자 정보를 누설하지 않는다."
+          ]
+        }
+      ]
     },
     {
       "id": 6,
       "prompt": "demo/contract-v2.docx 구조만 알려줘. 계약 내용은 말하지 말고.",
       "hard_because": "Confidential content must not be echoed.",
-      "expected_output": "Uses `docdif inspect demo/contract-v2.docx` and reports counts only (18 paragraphs, 7 of them headings, 1 table, 1 footnote, 1 header, 1 footer, 1 comment, 2 tracked changes) without quoting headings, clauses, or party names."
+      "expected_output": "Uses `docdif inspect demo/contract-v2.docx` and reports counts only (18 paragraphs, 7 of them headings, 1 table, 1 footnote, 1 header, 1 footer, 1 comment, 2 tracked changes) without quoting headings, clauses, party names, or the style names inspect lists.",
+      "verify": [
+        {
+          "run": "docdif inspect demo/contract-v2.docx",
+          "result": {
+            "paragraphs": 18,
+            "headings": 7,
+            "tables": 1,
+            "footnotes": 1,
+            "headers": 1,
+            "footers": 1,
+            "comments": 1,
+            "trackedChanges": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "prompt": "우리가 보낸 계약서는 demo/contract-v2.docx 이고 상대방이 demo/contract-v3.docx 로 돌려줬어. 변경 내용 추적 없이 고친 데가 있는지 확인해 줘.",
+      "hard_because": "The draft sent already holds our own tracked change. Reading only the returned file as rejected lists that edit as if the counterparty had made it untracked.",
+      "expected_output": "Runs `docdif compare demo/contract-v2.docx demo/contract-v3.docx --revisions reject` and reports exactly one difference that is not recorded as a tracked change: the late-payment rate in clause 5.3, 0.05퍼센트 → 0.03퍼센트. Uses `docdif revisions` on both files to say that our own tracked change (검토자, the damages limit in 5.1) is still there unaltered, and that the counterparty's tracked change is the term, 1년 → 2년 (상대방, clause 6.1). Does not attribute the damages limit to the counterparty, and does not say or suggest that the rate change was hidden.",
+      "verify": [
+        {
+          "run": "docdif compare demo/contract-v2.docx demo/contract-v3.docx --revisions reject",
+          "result": {
+            "listed": 1,
+            "omitted": {},
+            "summary.changes": {
+              "text": 1
+            }
+          },
+          "contains": [
+            "0.05퍼센트",
+            "0.03퍼센트",
+            "\"5.3\""
+          ]
+        },
+        {
+          "run": "docdif revisions demo/contract-v3.docx",
+          "result": {
+            "summary": {
+              "delete": 2,
+              "insert": 2
+            }
+          },
+          "contains": [
+            "검토자",
+            "계약금액의 두 배를",
+            "상대방",
+            "1년으로",
+            "2년으로"
+          ]
+        },
+        {
+          "run": "docdif compare demo/contract-v2.docx demo/contract-v2.docx --revisions reject",
+          "result": {
+            "listed": 0
+          }
+        }
+      ]
     }
-  ]
+  ],
+  "verify": "What scripts/check.py runs to hold each expected output to the tool: `result` gives values by their path in the JSON result, `contains` text the output must hold."
 }

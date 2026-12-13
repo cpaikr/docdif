@@ -273,13 +273,14 @@ Examples:
   docdif version
   docdif version --check
 
---check adds releaseCheck: how this version compares with the latest
-release on GitHub, from what docdif learned in the last day or by asking
-again (at most once an hour after a failed attempt), how fresh that is, and
-any problem reaching it. A problem is part of the result, not a failure. A
-JSON compare makes the same check and adds advisories to its envelope when
-there is something to say. docdif never updates itself.
-DOCDIF_NO_UPDATE_CHECK=1 turns checks off.")]
+--check asks GitHub for the latest release and adds releaseCheck: comparison
+(newer, equal, ahead, no_stable_release, or uncomparable; null when nothing
+is known, and problems says why), latestVersion, releaseUrl, and freshness
+(fresh, stale, or unavailable). A problem is part of the result, not a
+failure: without an answer the report falls back on the last one. A JSON
+compare asks at most once a day, or an hour after a failed request, and
+adds advisories to its envelope when there is something to say. docdif
+never updates itself. DOCDIF_NO_UPDATE_CHECK=1 turns checks off.")]
     Version {
         /// Compare with the latest published release.
         #[arg(long)]
