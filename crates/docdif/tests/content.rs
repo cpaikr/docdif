@@ -309,6 +309,7 @@ fn many_sections_inheriting_one_header_compare_in_linear_time() {
         styles: Vec::new(),
         revisions: Vec::new(),
         not_compared: Vec::new(),
+        unlabelled: Vec::new(),
         comments: 0,
         macros: false,
     };

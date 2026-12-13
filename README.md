@@ -8,11 +8,13 @@ its side-by-side HTML report. Word (`.docx`, `.docm`) comes first, then
 PDF, HWP, and HWPX. Its results never depend on Word; Word is used only
 to convert inputs the reader rejects, such as `.doc`, where it is installed.
 
-**Status:** M2 is done: the body of a Word document (paragraphs, tables,
+**Status:** M3 is done: the body of a Word document (paragraphs, tables,
 tracked changes), its footnotes and endnotes, headers and footers, text
-boxes, pictures, and sections are read and compared, and results Word
-recomputes (page numbers, tables of contents, cross-references, dates)
-are counted apart. Numbering labels are next (M3). See [PLAN.md](PLAN.md).
+boxes, pictures, and sections are read and compared, numbered paragraphs
+carry the label Word shows (제3조, 1.1, (a)), and what Word recomputes
+(page numbers, tables of contents, cross-references, dates, and the
+labels after an inserted clause) is counted apart. The HTML report is
+next (M4). See [PLAN.md](PLAN.md).
 
 ## Commands
 
@@ -20,18 +22,20 @@ Every command prints one JSON envelope on stdout (`--pretty` indents it)
 unless `--format text` asks for a plain listing; `docdif <command> --help`
 has the details and examples.
 
-- `docdif inspect DOC`: counts of paragraphs, headings, tables, sections,
-  headers, footers, notes, comments, pictures, text boxes, fields, and
+- `docdif inspect DOC`: counts of paragraphs, headings, numbered
+  paragraphs, tables, sections, headers, footers, notes, comments, pictures, text boxes, fields, and
   tracked changes, and the styles in use. No document text.
 - `docdif text DOC [--heading TEXT] [--paragraph N[-M]]`: the body's
-  blocks with index, style, the headings above them, and their pictures
-  and text boxes.
+  blocks with index, style, list label, the headings above them, and
+  their pictures and text boxes.
 - `docdif revisions DOC`: the document's tracked changes with kind,
   author, date, text, and place.
 - `docdif compare BASE OTHER`: what changed between two documents, with
-  differences only in computed field results counted as `computed`.
-  Options: `--kind paragraph,text,table,note,header,footer,picture,textbox,section`, `--limit N` (default 500; 0 for all),
-  `--all` (every block pair), `--revisions accept|reject` (default
+  differences only in computed field results, or only in labels that
+  follow from the paragraphs before them, counted as `computed`. Options:
+  `--kind KIND,...` (`paragraph`, `text`, `table`, `note`, `header`,
+  `footer`, `picture`, `textbox`, `section`, `numbering`), `--limit N`
+  (default 500; 0 for all), `--all` (every block pair), `--revisions accept|reject` (default
   accept), `--base-revisions`/`--other-revisions`, `--align
   content|position`, and `-o FILE [--force]`.
 - `docdif version` prints the version and contract; `docdif --version`
@@ -49,7 +53,7 @@ has the details and examples.
 | `fixtures/private/` | Real documents for local checks; git-ignored |
 | `scripts/check.py` | All repository checks |
 | `scripts/word_fixture.py` | Has Word write `fixtures/word/` (Windows, Word, pywin32) |
-| `scripts/parity.py`, `scripts/revision_parity.py` | Oracles: python-docx text, Word's Accept and Reject All |
+| `scripts/parity.py`, `scripts/revision_parity.py`, `scripts/numbering_parity.py` | Oracles: python-docx text, Word's Accept and Reject All, Word's list labels |
 
 ## Building
 
@@ -63,7 +67,8 @@ python scripts/check.py
 `scripts/check.py` needs only the Python standard library. With
 python-docx installed it also opens every fixture with it and checks
 `docdif text` against it; on Windows with Word and pywin32 it checks
-the accepted and rejected views against Word's own.
+the accepted and rejected views, and the list labels, against Word's
+own.
 
 ## Licence
 

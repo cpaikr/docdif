@@ -34,7 +34,14 @@ Status:
   instead of listed. The Word-saved fixtures gained a text box, an inline
   picture, and note text. The private corpus was again not present, so
   its smoke run is still to do (TODO.md).
-- Next action: M3, numbering labels.
+- M3 done on 2026-12-13: the label Word shows for each numbered
+  paragraph, in the model, `text`, every change's place, and heading
+  paths; the kind `numbering`; and renumbering counted under `computed`.
+  Labels agree with Word's `ListFormat.ListString` in both views of every
+  Word-saved fixture (`scripts/numbering_parity.py`), which gained a
+  numbering document. The private corpus was again not present, so its
+  label parity is still to do (TODO.md).
+- Next action: M4, the HTML report.
 
 ## Decisions
 
@@ -76,7 +83,7 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 - **`docx::model`:** an immutable `Document`.
 - **`docx::revisions`:** the tracked changes of one file, for the
   `revisions` command and the warning.
-- **`docx::numbering`** (M3): the label Word shows for each numbered
+- **`docx::numbering`:** the label Word shows for each numbered
   paragraph.
 - **`docx::diff`:** block alignment, table and paragraph changes, result
   types, ids, and the `compare` listing.
@@ -143,7 +150,8 @@ program (`word.rs` with its script): converting a rejected input.
 ## Comparison
 
 - **Kinds (v1):** `paragraph` (inserted, deleted, moved), `text`, `table`,
-  `note`, `header`, `footer`, `picture`, `textbox`, `section`. Later:
+  `note`, `header`, `footer`, `picture`, `textbox`, `section`,
+  `numbering`. Later:
   `format`, `style`, `comment`. One vocabulary for `--kind` and the output.
 - **Text:** compared exactly after alignment; a changed paragraph carries
   both texts and word marks.
@@ -167,7 +175,11 @@ program (`word.rs` with its script): converting a rejected input.
   **Sections:** by index, compared as a page-setup description.
 - **Numbering:** a paragraph's label is shown with every change in it. A
   label that differs only because paragraphs were inserted above is
-  computed; a changed numbering level or list is a change.
+  computed. A paired paragraph whose level, number format, or label text
+  changed, where a list begins or restarts on one side only, or that is
+  numbered on one side only is a `numbering` change. It is a kind of its
+  own, beside any `text` change of the same paragraph, so `text` still
+  means the words changed and `--kind` can pick either.
 - **Pictures:** by a hash of the image bytes (FNV-1a over the image
   part), a linked picture by its target, on paired paragraphs and cells.
 - **One file against itself:** `compare DOC DOC --base-revisions reject`
@@ -314,8 +326,6 @@ pedantic, tests, and a CLI smoke run.
 A file-format fact counts as verified only after it is observed in a
 Word-saved file. Verified so far: TODO.md, "Verification". Still open:
 
-- numbering reached through a paragraph style, level overrides, and the
-  Korean `numFmt` values Word writes;
 - which header and footer Word shows in a section that names none
   (Word-saved files show such a section; what Word displays there is
   taken from the specification);

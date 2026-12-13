@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -53,6 +54,9 @@ pub struct Document {
     /// Content in the document or package that is not compared, by what it
     /// is.
     pub not_compared: Vec<(&'static str, usize)>,
+    /// What left numbered paragraphs without a label (a number format docdif
+    /// does not know, or a list the file does not define), with how many.
+    pub unlabelled: Vec<(String, usize)>,
     /// Comments in their part.
     pub comments: usize,
     /// Macro-enabled (`.docm`); the macros themselves are not read.
@@ -202,9 +206,12 @@ pub struct Paragraph {
     /// The outline level (0 for a top heading) from the paragraph or its
     /// style chain; `None` for body text.
     pub outline: Option<u8>,
-    /// List numbering as written: `numId` and level. The label Word shows
-    /// is computed in M3.
-    pub numbering: Option<(String, u8)>,
+    /// The list numbering, from the paragraph or its style, with the label
+    /// Word shows. `None` also for a paragraph Word does not number though
+    /// the file says to (a hidden one, say).
+    pub numbering: Option<Box<Numbering>>,
+    /// Ends a section (`w:sectPr` in its properties).
+    pub ends_section: bool,
     /// The text in this view: tabs as `\t`, line breaks as `\n`, and
     /// field results as Word saved them. Text boxes' text is not part of
     /// it.
@@ -221,6 +228,57 @@ pub struct Paragraph {
     pub pictures: Vec<Image>,
     /// Text boxes anchored here, in order.
     pub text_boxes: Vec<TextBox>,
+}
+
+/// A paragraph's place in a list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Numbering {
+    /// The list (`w:numId`).
+    pub num: String,
+    /// The list level, 0 for the first.
+    pub level: u8,
+    /// The label as Word shows it (`제3조`, `1.1`, `(a)`), without the tab or
+    /// space after it. A symbol font's bullet is `•`. Empty when Word shows
+    /// none, or docdif cannot tell it ([`Document::unlabelled`]).
+    pub label: String,
+    /// The level's format: its text, the number format of each number in
+    /// it, and `legal` (`"%1.%2" upperRoman, decimal`). Shared by the
+    /// paragraphs at one level of a list.
+    pub format: Rc<str>,
+    /// Where the count at this level started, when it started here.
+    pub start: Option<Start>,
+    /// The run of the list the paragraph counts in, from where the list
+    /// began or was restarted: a number of its own among its story's.
+    pub run: usize,
+}
+
+/// A count that starts at a paragraph instead of going on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    pub at: i64,
+    /// The whole list begins or is restarted (`w:startOverride`) here, not
+    /// only a level of it after a higher one moved on.
+    pub list: bool,
+}
+
+impl Numbering {
+    /// Whether two paragraphs are numbered differently however many others
+    /// come before them: at another level, or in another format.
+    pub fn differs(&self, other: &Self) -> bool {
+        self.level != other.level || self.format != other.format
+    }
+
+    /// The label, level, and format, and where a count starts there that
+    /// begins the list or is not at 1: `1.2 (level 2, "%1.%2" decimal, decimal)`.
+    pub fn describe(&self) -> String {
+        let label = if self.label.is_empty() { "no label" } else { &self.label };
+        let start = match self.start {
+            Some(Start { at, list: true }) => format!(", starts the list at {at}"),
+            Some(Start { at, list: false }) if at != 1 => format!(", starts at {at}"),
+            _ => String::new(),
+        };
+        format!("{label} (level {}, {}{start})", self.level + 1, self.format)
+    }
 }
 
 /// A field (`w:fldChar` with `w:instrText`, or `w:fldSimple`).
@@ -266,6 +324,16 @@ pub struct TextBox {
 }
 
 impl Paragraph {
+    /// The label Word shows before the text; empty for none.
+    pub fn label(&self) -> &str {
+        self.numbering.as_ref().map_or("", |n| n.label.as_str())
+    }
+
+    /// The paragraph as a heading is named: its label, then its text.
+    pub fn title(&self) -> String {
+        [self.label().trim(), self.text.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+
     /// The text compared: each computed field's result replaced by its
     /// instruction, so a result Word recomputes is no difference.
     pub fn content(&self) -> Cow<'_, str> {
@@ -348,6 +416,7 @@ impl Paragraph {
             style: later.style,
             outline: later.outline,
             numbering: later.numbering,
+            ends_section: later.ends_section,
             text: self.text,
             computed: self.computed,
             fields: self.fields,
@@ -388,6 +457,33 @@ pub fn all_paragraphs(blocks: &[Block]) -> Vec<&Paragraph> {
     out
 }
 
+/// The paragraphs [`Cell::text`] joins: those of `blocks`, nested tables
+/// included, not those in text boxes.
+pub fn cell_paragraphs(blocks: &[Block]) -> Vec<&Paragraph> {
+    fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a Paragraph>) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(p) => out.push(p),
+                Block::Table(t) => {
+                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                        walk(&cell.blocks, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, &mut out);
+    out
+}
+
+/// The labels of paragraphs whose texts are joined by newlines, joined the
+/// same way; `None` when none has one.
+pub fn joined_labels(paragraphs: &[&Paragraph]) -> Option<String> {
+    let labels: Vec<&str> = paragraphs.iter().map(|p| p.label()).collect();
+    labels.iter().any(|l| !l.is_empty()).then(|| labels.join("\n"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Table {
     pub rows: Vec<Row>,
@@ -412,39 +508,34 @@ pub struct Cell {
 impl Cell {
     /// The cell's paragraphs, nested tables included, joined by newlines.
     pub fn text(&self) -> String {
-        let mut parts = Vec::new();
-        collect(&self.blocks, &|p| p.text.clone(), &mut parts);
-        parts.join("\n")
+        cell_paragraphs(&self.blocks).iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")
     }
 
     /// What the cell compares: as [`Cell::text`], with each paragraph's
     /// [`Paragraph::content`].
     pub fn content(&self) -> String {
-        let mut parts = Vec::new();
-        collect(&self.blocks, &|p| p.content().into_owned(), &mut parts);
-        parts.join("\n")
+        cell_paragraphs(&self.blocks).iter().map(|p| p.content()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The labels of the paragraphs [`Cell::text`] joins, joined the same
+    /// way; `None` when none has one.
+    pub fn labels(&self) -> Option<String> {
+        joined_labels(&cell_paragraphs(&self.blocks))
     }
 }
 
 impl Table {
+    /// Each row's cell labels, in the shape of [`Table::texts`]; `None`
+    /// when no paragraph in the table has one.
+    pub fn labels(&self) -> Option<Vec<Vec<String>>> {
+        let label = |c: &Cell| c.labels().unwrap_or_default();
+        let out: Vec<Vec<String>> = self.rows.iter().map(|r| r.cells.iter().map(label).collect()).collect();
+        out.iter().flatten().any(|l| !l.is_empty()).then_some(out)
+    }
+
     /// Each row's cell texts.
     pub fn texts(&self) -> Vec<Vec<String>> {
         self.rows.iter().map(|r| r.cells.iter().map(Cell::text).collect()).collect()
-    }
-}
-
-/// `each` of the paragraphs in `blocks`, nested tables included, not text
-/// boxes.
-fn collect(blocks: &[Block], each: &dyn Fn(&Paragraph) -> String, out: &mut Vec<String>) {
-    for block in blocks {
-        match block {
-            Block::Paragraph(p) => out.push(each(p)),
-            Block::Table(t) => {
-                for cell in t.rows.iter().flat_map(|r| &r.cells) {
-                    collect(&cell.blocks, each, out);
-                }
-            }
-        }
     }
 }
 
@@ -458,7 +549,17 @@ pub struct Style {
     /// text (level 9), which ends the lookup.
     #[allow(clippy::option_option, reason = "unset, set to body text, or set to a level")]
     pub outline: Option<Option<u8>>,
+    /// The style's own `w:numPr`.
+    pub numbering: NumberingProperties,
     pub default: bool,
+}
+
+/// The numbering properties of a style or paragraph as written: `w:numId`
+/// and `w:ilvl`, each on its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NumberingProperties {
+    pub num: Option<String>,
+    pub level: Option<u8>,
 }
 
 /// What a tracked change did.
@@ -650,6 +751,13 @@ impl Document {
                     if n == 1 { "" } else { "s" },
                     self.view.as_str()
                 ),
+            });
+        }
+        if !self.unlabelled.is_empty() {
+            let what: Vec<String> = self.unlabelled.iter().map(|(name, n)| format!("{name} ({n})")).collect();
+            out.push(Warning {
+                code: "numbering_unknown",
+                message: format!("{file}: numbered paragraphs shown without their label: {}", what.join(", ")),
             });
         }
         if !self.not_compared.is_empty() {

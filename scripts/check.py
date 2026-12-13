@@ -8,8 +8,10 @@ Standard library only. When python-docx is installed (CI installs it),
 the fixture check also opens each fixture with it and checks reader parity
 against it (scripts/parity.py). On Windows with Word and pywin32, tracked
 fixtures are also checked against Word's Accept All and Reject All
-(scripts/revision_parity.py). When fixtures/private/ holds documents, a
-smoke run reads and compares them. Output never names private documents
+(scripts/revision_parity.py), and list labels against the ones it shows
+(scripts/numbering_parity.py). When fixtures/private/ holds documents, a
+smoke run reads and compares them, and their labels are checked against
+Word's where Word is. Output never names private documents
 or prints anything read from them: only counts, and a failing document's
 index.
 """
@@ -171,10 +173,16 @@ def fixtures() -> list[Path]:
     return [*synthetic, *saved]
 
 
-def oracle(script: str, label: str, docs: list[Path]) -> None:
-    """Runs an oracle script on public fixtures, so its details may be shown."""
+def private_documents() -> list[Path]:
+    """Documents in fixtures/private/, without Word's lock files (~$...)."""
+    return sorted(p for p in PRIVATE.rglob("*.docx") if p.is_file() and not p.name.startswith("~$"))
+
+
+def oracle(script: str, label: str, docs: list[Path], *, show: bool = True) -> None:
+    """Runs an oracle script. `show` prints names and text, so it is for
+    public fixtures only."""
     proc = subprocess.run(
-        [sys.executable, "-I", str(SCRIPTS / script), "--show", str(EXE), *map(str, docs)],
+        [sys.executable, "-I", str(SCRIPTS / script), *(["--show"] if show else []), str(EXE), *map(str, docs)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -182,7 +190,8 @@ def oracle(script: str, label: str, docs: list[Path]) -> None:
     )
     lines = proc.stdout.strip().splitlines()
     if proc.returncode != 0:
-        print(proc.stdout + proc.stderr, end="")
+        # A traceback may hold a path, so a private run's stays out.
+        print(proc.stdout + (proc.stderr if show else ""), end="")
         fail(label)
     else:
         summary = lines[-1].strip().split(": ", 1)[-1] if lines else ""
@@ -208,14 +217,18 @@ def has_word() -> bool:
     return subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True).returncode == 0
 
 
-def revision_parity(docs: list[Path]) -> None:
-    """Accepted and rejected views against Word's own, where Word is."""
+def word_parity(docs: list[Path]) -> None:
+    """Accepted and rejected views, and list labels, against Word's own,
+    where Word is."""
     if not EXE.is_file():
         return
     if not has_word():
-        print("note revision parity with Word skipped: needs Windows, Word, and pywin32")
+        print("note revision and numbering parity with Word skipped: needs Windows, Word, and pywin32")
         return
     oracle("revision_parity.py", "revision parity with Word", docs)
+    oracle("numbering_parity.py", "numbering parity with Word", docs)
+    if private := private_documents():
+        oracle("numbering_parity.py", "private numbering parity with Word", private, show=False)
 
 
 def run_json(args: list[str]) -> tuple[int, dict]:
@@ -235,11 +248,8 @@ def private_smoke() -> None:
     changes), and compared with the next one. Prints counts and, for a
     failure, the document's index in sorted order: never a name, path, or
     anything read from a document."""
-    if not PRIVATE.is_dir() or not EXE.is_file():
-        return
-    # Word's lock files (~$...) are not documents.
-    docs = sorted(p for p in PRIVATE.rglob("*.docx") if p.is_file() and not p.name.startswith("~$"))
-    if not docs:
+    docs = private_documents()
+    if not docs or not EXE.is_file():
         return
     passed = failed = 0
     for i, doc in enumerate(docs):
@@ -300,7 +310,7 @@ def main() -> int:
     cli_smoke()
     docs = fixtures()
     parity(docs)
-    revision_parity(docs)
+    word_parity(docs)
     private_smoke()
     word_fixture_helpers()
     if errors:

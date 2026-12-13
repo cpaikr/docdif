@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 
+use docdif::docx::diff::{CompareOptions, compare};
 use docdif::docx::model::{
-    Block, Document, HeaderType, Image, Location, Paragraph, RevisionKind, Table, View, all_paragraphs,
+    Block, Document, HeaderType, Image, Location, Numbering, Paragraph, RevisionKind, Table, View, all_paragraphs,
 };
 use docdif::docx::read_path;
 
@@ -25,11 +26,7 @@ fn read(name: &str, view: View) -> Document {
 
 /// The main part as Word wrote it.
 fn document_xml(name: &str) -> String {
-    let file = std::fs::File::open(fixture(name)).unwrap();
-    let mut zip = zip::ZipArchive::new(file).unwrap();
-    let mut xml = String::new();
-    zip.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
-    xml
+    part_xml(name, "word/document.xml")
 }
 
 fn count(xml: &str, needle: &str) -> usize {
@@ -89,11 +86,11 @@ fn numbering_is_direct_and_headings_come_from_styles() {
     let xml = document_xml("word-saved.docx");
     assert_eq!(count(&xml, "<w:numPr>"), 9);
     let doc = read("word-saved.docx", View::Accept);
-    let numbered: Vec<&(String, u8)> = doc.paragraphs().filter_map(|p| p.numbering.as_ref()).collect();
+    let numbered: Vec<&Numbering> = doc.paragraphs().filter_map(|p| p.numbering.as_deref()).collect();
     assert_eq!(numbered.len(), 9);
-    assert!(numbered.iter().all(|(id, _)| id == "1"));
-    assert_eq!(numbered.iter().filter(|(_, level)| *level == 0).count(), 3);
-    assert_eq!(numbered.iter().filter(|(_, level)| *level == 1).count(), 6);
+    assert!(numbered.iter().all(|n| n.num == "1"));
+    assert_eq!(numbered.iter().filter(|n| n.level == 0).count(), 3);
+    assert_eq!(numbered.iter().filter(|n| n.level == 1).count(), 6);
     let levels: Vec<u8> = doc.paragraphs().filter_map(|p| p.outline).collect();
     assert_eq!(levels, [0, 1, 1, 1]);
 }
@@ -188,7 +185,8 @@ fn accepting_every_change_joins_moves_and_inserts() {
     let joined = paragraph(&saved, "The library pays").text.clone() + &paragraph(&saved, "Fees are due").text;
     let pays = paragraph(&doc, "The library pays");
     assert_eq!(pays.text, joined);
-    assert_eq!(pays.numbering, Some(("1".to_owned(), 1)));
+    let numbering = pays.numbering.as_deref().unwrap();
+    assert_eq!((numbering.num.as_str(), numbering.level), ("1", 1));
 
     // The moved paragraph stands above the term paragraph, and the
     // paragraph it left is gone with its mark.
@@ -292,4 +290,128 @@ fn notes_headers_and_footers_are_read_and_the_second_section_names_none() {
     let date = field(HeaderType::First);
     assert_eq!((date[0].instruction.as_str(), date[0].computed), (r"DATE \* MERGEFORMAT", true));
     assert!(part_xml("word-saved.docx", "word/footer3.xml").contains(r#"<w:fldSimple w:instr=" DATE "#));
+}
+
+const NUMBERING: &str = "word-numbering.docx";
+
+/// Every labelled paragraph of the body and its table, in order.
+fn labels(doc: &Document) -> Vec<(String, String)> {
+    all_paragraphs(&doc.body)
+        .iter()
+        .filter(|p| !p.label().is_empty())
+        .map(|p| (p.label().to_owned(), p.text.clone()))
+        .collect()
+}
+
+#[test]
+fn word_writes_each_kind_of_list_as_the_numbering_rules_expect() {
+    let numbering = part_xml(NUMBERING, "word/numbering.xml");
+    let styles = part_xml(NUMBERING, "word/styles.xml");
+    let document = document_xml(NUMBERING);
+    for format in [
+        "ganada",
+        "decimalEnclosedCircle",
+        "chosung",
+        "koreanCounting",
+        "koreanDigital",
+        "koreanLegal",
+        "koreanDigital2",
+        "decimalZero",
+        "lowerLetter",
+        "upperRoman",
+        "bullet",
+    ] {
+        assert!(numbering.contains(&format!(r#"<w:numFmt w:val="{format}"/>"#)), "{format}");
+    }
+    assert!(numbering.contains(r#"<w:lvlText w:val="제%1조"/>"#));
+    assert!(numbering.contains("<w:isLgl/>"));
+    // Restarted with `w:startOverride`, and a level replaced whole.
+    assert!(numbering.contains(r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>"#));
+    assert!(numbering.contains(r#"<w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0">"#));
+    // A style's level and its list's level name each other; the first
+    // level is left out of the style.
+    for (style, level) in [("Heading1", ""), ("Heading2", r#"<w:ilvl w:val="1"/>"#), ("Shelf", "")] {
+        assert!(numbering.contains(&format!(r#"<w:pStyle w:val="{style}"/>"#)), "{style}");
+        let at = styles.find(&format!(r#"w:styleId="{style}""#)).unwrap();
+        let end = at + styles[at..].find("</w:style>").unwrap();
+        assert!(styles[at..end].contains(&format!("<w:numPr>{level}<w:numId ")), "{style}");
+    }
+    assert_eq!(count(&document, r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>"#), 1);
+    // The tracked change of level keeps the old one.
+    assert_eq!(count(&document, "<w:pPrChange "), 1);
+}
+
+#[test]
+fn every_label_of_the_numbering_document_is_the_one_word_shows() {
+    // What Word's ListString gives; scripts/numbering_parity.py checks it
+    // against Word itself.
+    let before: &[(&str, &str)] = &[
+        ("제1조", "Loans"),
+        ("1.1", "The library lends volumes to the bindery."),
+        ("1.2", "Each loan lasts thirty days."),
+        ("1.2.1", "A loan may be renewed once."),
+        // Empty, and counted.
+        ("1.2.2", ""),
+        ("1.2.3", "A renewal is asked for in writing."),
+        // "Note to the reader" opts out with numId 0.
+        ("제2조", "요금"),
+        ("2.1", "요금은 매월 말에 정산한다."),
+        ("가.", "대여 목록을 확인한다."),
+        ("①", "서가 번호를 적는다."),
+        ("ㄱ)", "겉장을 살핀다."),
+        ("(하나)", "책등을 살핀다."),
+        ("일)", "면지를 살핀다."),
+        ("[일]", "실을 살핀다."),
+        ("一.", "풀을 살핀다."),
+        ("01.", "Weigh the volume."),
+        ("(a)", "Sign the list."),
+        ("Part I", "Crates"),
+        ("1.1", "Pine crates"),
+        ("1.2", "Oak crates"),
+        ("Step 1:", "Open the crate."),
+        ("Step 2:", "Count the volumes."),
+        ("Step 3:", "Close the crate."),
+        ("Step 1:", "Label the crate."),
+        ("Step 2:", "Seal the crate."),
+        ("I.", "North shelf"),
+        ("II.", "South shelf"),
+        ("III.", "East shelf"),
+        ("IV.", "West shelf"),
+        ("•", "Tape"),
+        ("•", "Thread"),
+        ("1)", "Spine"),
+        ("2)", "Cover"),
+        ("3)", ""),
+        ("4)", "Endpapers"),
+        ("Box 1.", "Tape measures"),
+        ("Box 2.", "Awls"),
+        ("Box 5.", "Needles"),
+        ("Box 6.", "Beeswax"),
+        ("Box 7.", "Bone folders"),
+        // The replaced level letters the count it shares.
+        ("Box H.", "Linen"),
+    ];
+    let owned = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+        all.iter().map(|(l, t)| ((*l).to_owned(), (*t).to_owned())).collect()
+    };
+    assert_eq!(labels(&read(NUMBERING, View::Reject)), owned(before));
+
+    // Accepted: a clause inserted, a step deleted, and a crate moved up a
+    // level, each renumbering what follows it.
+    let mut after = before.to_vec();
+    after.remove(21);
+    after.insert(2, ("1.2", "The bindery signs for each loan."));
+    for (at, label) in [(3, "1.3"), (4, "1.3.1"), (5, "1.3.2"), (6, "1.3.3"), (20, "Part II"), (22, "Step 2:")] {
+        after[at].0 = label;
+    }
+    assert_eq!(labels(&read(NUMBERING, View::Accept)), owned(&after));
+}
+
+#[test]
+fn the_numbering_documents_tracked_changes_are_three_changes_and_the_rest_computed() {
+    let (before, after) = (read(NUMBERING, View::Reject), read(NUMBERING, View::Accept));
+    let result = compare(&before, &after, &CompareOptions::default());
+    let ids: Vec<&str> = result.changes.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["body:-:p4:paragraph", "body:p22:p23:numbering", "body:p24:-:paragraph"]);
+    assert_eq!(result.summary.computed, 4);
 }

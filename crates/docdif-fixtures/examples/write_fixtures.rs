@@ -12,6 +12,7 @@ fn main() {
         ("tracked.docx", docdif_fixtures::tracked()),
         ("notes.docx", docdif_fixtures::notes()),
         ("content.docx", docdif_fixtures::content(&docdif_fixtures::Content::default())),
+        ("agreement.docx", docdif_fixtures::agreement()),
         ("macro.docm", docdif_fixtures::basic().macro_enabled()),
     ];
     for (name, doc) in fixtures {

@@ -4,6 +4,7 @@
 
 pub mod diff;
 pub mod model;
+mod numbering;
 pub mod reader;
 pub mod views;
 

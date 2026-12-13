@@ -4,10 +4,11 @@
 shipped as a standalone executable. [README.md](README.md) owns commands
 and building; [PLAN.md](PLAN.md) owns the design decisions and milestones.
 This file describes what exists now and the boundaries new code must
-respect. As of M2 docdif reads a Word document's body (paragraphs and
+respect. As of M3 docdif reads a Word document's body (paragraphs and
 tables, tracked changes in either view), footnotes and endnotes, headers
-and footers, text boxes, pictures, fields, and sections, and compares two
-documents across all of them.
+and footers, text boxes, pictures, fields, and sections, computes the
+label of every numbered paragraph, and compares two documents across all
+of them.
 
 ## Boundaries
 
@@ -38,6 +39,13 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     removed in the view.
     Charts, SmartArt, embedded objects, other shapes, comments, and macros
     are counted for the `not_compared` warning;
+  - [numbering.rs](crates/docdif/src/docx/numbering.rs): the label Word
+    shows for each numbered paragraph, computed once a view is read, so
+    paragraphs the view drops do not count. Its module doc states the
+    rules: which list and level a paragraph is in, what shares a counter,
+    what counts, and which stories count apart. A number format it does
+    not know leaves the paragraph without a label and is counted in a
+    `numbering_unknown` warning;
   - [model.rs](crates/docdif/src/docx/model.rs): the immutable document:
     blocks (paragraphs, tables of rows of cells of blocks), sections with
     their page setup and header and footer slots, header and footer
@@ -50,17 +58,22 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
     align as one sequence keyed by heading text with typed labels (제3조,
     1.1, (a)) dropped; paired tables align columns, then rows by their
     cells in aligned columns (so a column reorder is one moved column),
-    then cells;
-    changed text carries word marks. A pair whose content is equal but
+    then cells; changed text carries word marks. A pair whose content is equal but
     whose text differs (only computed results changed) counts under
     `summary.computed` and is not listed (cells, text boxes, notes,
     headers, and footers too). Pictures and text boxes compare on paired
     paragraphs and cells, and are listed with a block, row, column, or
     cell only one file has; notes pair through references in
     paired paragraphs, cells, and text boxes, then by content; headers and footers by section
-    and type in use; sections by index. Ids are built from locations
+    and type in use; sections by index. A paired paragraph's list level,
+    number format, label text, or beginning of a list (a restart) that
+    differs, or numbering on one side only, is a `numbering` change next
+    to any change of its text; a label that differs for any other reason
+    follows from the paragraphs before it and counts as computed. Labels
+    take no part in alignment. Ids are built from locations
     (`body:p3:p3:i1-1`, `note:f1:f1:note`,
-    `header:s1.default:s1.default:header`, `section:s2:s2:section`), never
+    `header:s1.default:s1.default:header`, `section:s2:s2:section`,
+    `body:p3:p4:numbering`), never
     from text. Each pairing runs in a fixed orientation and is turned
     round, so swapping inputs mirrors the result;
   - [views.rs](crates/docdif/src/docx/views.rs): the `inspect`, `text`,
@@ -82,9 +95,8 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   All five were copied from pptdif at `4403b1b` (which took them from
   xldif at `8b272fd`) and say so in their headers; only their wording was
   changed to name Word documents, and the review fixes marked "Not in
-  pptdif" (listed in [TODO.md](TODO.md) for the siblings). Some of
-  `package` and `xml` is still unused, hence their `dead_code`
-  allowances in `lib.rs`.
+  pptdif" (listed in [TODO.md](TODO.md) for the siblings). `xml` keeps
+  helpers only pptdif uses, hence its `dead_code` allowance in `lib.rs`.
 - [`crates/docdif-cli`](crates/docdif-cli/src/main.rs) parses arguments
   (clap), runs one command, and writes one stdout document
   ([envelope.rs](crates/docdif-cli/src/envelope.rs)). It will own the one
@@ -98,11 +110,13 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 - [`scripts/word_fixture.py`](scripts/word_fixture.py) has Word (COM, on
   Windows) save the invented documents in [`fixtures/word/`](fixtures/word),
   the evidence for file-format facts.
-- Two oracles check the reader from outside, both run by `check.py`:
+- Three oracles check the reader from outside, all run by `check.py`:
   [`scripts/parity.py`](scripts/parity.py) compares `docdif text` with
-  python-docx, and [`scripts/revision_parity.py`](scripts/revision_parity.py)
-  compares the accepted and rejected views with Word's own Accept All and
-  Reject All (Windows with Word only).
+  python-docx; on Windows with Word,
+  [`scripts/revision_parity.py`](scripts/revision_parity.py) compares the
+  accepted and rejected views with Word's own Accept All and Reject All,
+  and [`scripts/numbering_parity.py`](scripts/numbering_parity.py) the
+  body's list labels with the ones Word shows.
 
 ## Invariants
 
@@ -111,7 +125,8 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
 - **No Word in results.** JSON results never depend on Word being
   installed; Word converts inputs and serves as a test oracle only.
 - **Bounded reads.** Every archive read is capped (`Limits`), so a hostile
-  file fails with `invalid_archive`; the reader caps records too.
+  file fails with `invalid_archive`; the reader caps records too, and the
+  label text a document may hold.
 - **One view per read.** A document is read with its tracked changes all
   accepted or all rejected; nothing downstream sees revision markup, only
   the revision list.
@@ -146,6 +161,11 @@ Contract version 1, shared in shape with xldif and pptdif:
   `footnote`, `endnote`, `section`, `type`, `textbox`, `picture`, and
   `image`; `inspect`'s `headers`, `footers`, `textBoxes`, `fields`, and
   `computedFields`; and `text`'s per-block `pictures` and `textBoxes`.
+- M3 added, also without one: the kind `numbering` (also for `--kind`);
+  `label` and, on a `numbering` change, `numbering` in a change's places;
+  `inspect`'s `numbered`; `text`'s `label`, `rowLabels`, and
+  `textBoxLabels`; and the warning `numbering_unknown`. Heading paths,
+  and so `text --heading`, hold a numbered heading's label.
 - `compare -o FILE` writes the result alone (indented JSON, or the text
   listing) to the file, and stdout carries the envelope with a summary
   and the output path as given. The output is never an input, even with
