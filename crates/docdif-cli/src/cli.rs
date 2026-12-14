@@ -30,7 +30,10 @@ as Word computes them. Page numbers, tables of contents, cross-references,
 and dates Word recomputes, and labels that only count differently because
 of the paragraphs before them, are counted apart as computed. A not_compared
 warning names what else a file holds (comments, charts, SmartArt, embedded
-objects, other shapes). Formatting is not compared.";
+objects, other shapes). Formatting is not compared.
+
+docdif upgrade installs the latest release over a release archive's
+executable; nothing else does.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -279,10 +282,40 @@ is known, and problems says why), latestVersion, releaseUrl, and freshness
 (fresh, stale, or unavailable). A problem is part of the result, not a
 failure: without an answer the report falls back on the last one. A JSON
 compare asks at most once a day, or an hour after a failed request, and
-adds advisories to its envelope when there is something to say. docdif
-never updates itself. DOCDIF_NO_UPDATE_CHECK=1 turns checks off.")]
+adds advisories to its envelope when there is something to say. A check
+never installs anything. DOCDIF_NO_UPDATE_CHECK=1 turns checks off.
+
+installation says how this docdif was installed: release_archive (docdif
+upgrade updates it) or source (cargo install updates it). target is the
+platform's release archive, or null where there is none.")]
     Version {
         /// Compare with the latest published release.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Replace this docdif with the latest release.
+    ///
+    /// Only an executable from a release archive replaces itself.
+    #[command(after_help = "\
+Examples:
+  docdif upgrade --check
+  docdif upgrade
+
+upgrade asks GitHub for the latest release, downloads this platform's
+archive, checks it against the release's SHA-256, runs the new executable
+to confirm its version, and swaps it in. On Windows the running executable
+stays beside it as .docdif-old-<pid>.exe until the next upgrade removes it.
+result.status is up_to_date, ahead, update_available or
+incomplete_distribution (with --check), or upgraded; --check downloads no
+archive and changes nothing. When an upgrade fails, the message says whether
+the installation was left as it was.
+
+A docdif built from source (cargo install) fails with
+unmanaged_installation, and the hint names the cargo command that updates
+it. DOCDIF_NO_UPDATE_CHECK does not apply: upgrade runs only when asked.")]
+    Upgrade {
+        /// Report what an upgrade would do without downloading or changing
+        /// anything.
         #[arg(long)]
         check: bool,
     },
@@ -296,6 +329,7 @@ impl Command {
             Self::Revisions { .. } => "revisions",
             Self::Compare { .. } => "compare",
             Self::Version { .. } => "version",
+            Self::Upgrade { .. } => "upgrade",
         }
     }
 }

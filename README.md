@@ -19,10 +19,11 @@ is counted apart. Formatting and comments are not compared. See
 
 ## Installing
 
-Releases will carry one archive, for Windows x64: download it from the
+Releases carry one archive, for Windows x64: download it from the
 [Releases page](https://github.com/cpaikr/docdif/releases), extract
-`docdif.exe`, and put it on `PATH`. Until the first release, and on other
-platforms, build from source with Rust 1.88 or later and a C compiler:
+`docdif.exe`, and put it on `PATH`. `docdif upgrade` then keeps it current.
+When that page lists no release, and on other platforms, build from source
+with Rust 1.89 or later and a C compiler:
 
 ```sh
 cargo install --locked --git https://github.com/cpaikr/docdif docdif-cli
@@ -60,9 +61,11 @@ has the details and examples.
   change whatever `--limit` says. It holds the documents' text and changed
   pictures, so it is as confidential as they are. [DESIGN.md](DESIGN.md)
   describes it.
-- `docdif version` prints the version and contract, and with `--check` how
-  it compares with the latest release; `docdif --version` prints the
-  version.
+- `docdif version` prints the version, the contract, and how docdif was
+  installed, and with `--check` how it compares with the latest release;
+  `docdif --version` prints the version.
+- `docdif upgrade` replaces a release archive's `docdif.exe` with the latest
+  release; `--check` only reports what it would do.
 
 `inspect`, `text`, and `compare` read tracked changes accepted by default;
 `--revisions reject` reads the text before them.
@@ -72,9 +75,20 @@ has the details and examples.
 A `compare` that prints JSON asks GitHub for the latest release, at most
 once a day, and when it has something to report, such as a newer release,
 adds an `advisories` list to the envelope. The result and exit status never
-change, and docdif never updates itself. Set `DOCDIF_NO_UPDATE_CHECK=1` to
-turn checks off. What is contacted, sent, and cached:
+change, and a check never installs anything. Set `DOCDIF_NO_UPDATE_CHECK=1`
+to turn checks off. What is contacted, sent, and cached:
 ["Network use"](skills/docdif/references/installation.md#network-use).
+
+### Upgrading
+
+`docdif upgrade` runs only when asked. It downloads the latest archive,
+checks it against the SHA-256 in the release manifest, runs the new
+executable to confirm its version, and swaps it in. When the swap fails, it
+puts the old executable back; if it cannot, or is killed halfway, one rename
+brings docdif back. A build from source fails with `unmanaged_installation`
+before any request: update it with cargo.
+["Updating"](skills/docdif/references/installation.md#updating) has the
+details, recovery included.
 
 ### Files
 
@@ -93,7 +107,7 @@ turn checks off. What is contacted, sent, and cached:
 
 ## Building
 
-Rust 1.88 or later, and a C compiler for the TLS library:
+Rust 1.89 or later, and a C compiler for the TLS library:
 
 ```sh
 cargo build --release

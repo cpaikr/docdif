@@ -5,7 +5,9 @@
 mod cli;
 mod commands;
 mod envelope;
+mod http;
 mod release_check;
+mod upgrade;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;

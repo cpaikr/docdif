@@ -53,8 +53,9 @@ Read `warnings` before reporting; in a comparison, `side` says which file:
 A JSON comparison may also carry `advisories`, notices about docdif itself
 that never change the result. On `update_available`, mention the newer
 release after the result ([installation](references/installation.md) says
-how to update) and update only when the user asks. Ignore the other codes
-(`update_check_*` and the like) unless the user asks.
+how to update). Run `docdif upgrade` only when the user asks for the update:
+it replaces the executable. Ignore the other codes (`update_check_*` and the
+like) unless the user asks.
 
 ## Route the task
 

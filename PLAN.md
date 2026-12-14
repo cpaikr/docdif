@@ -53,6 +53,8 @@ Status:
   passed the first six evals; the seventh (a sent draft with its own
   tracked changes) came out of that review and has not been tried
   (TODO.md).
+- `docdif upgrade` added on 2026-12-14, before the first release: the owner
+  asked for v0.0.1 to update itself as darty does. See "Upgrade".
 - Next action: the maintainer pushes the tag `v0.0.1` when ready
   (AGENTS.md, "Release"). Then the work under "After v1", in its order.
 
@@ -228,6 +230,8 @@ script): converting a rejected input.
 
 ## Commands
 
+- `docdif version [--check]` and `docdif upgrade [--check]`: see "Update
+  checks" and "Upgrade".
 - `docdif inspect DOC`: counts of paragraphs, tables, sections, notes,
   pictures, comments, and tracked changes, the styles in use, and reader
   warnings. It prints no document text.
@@ -277,9 +281,76 @@ pptdif's design ("Update checks" in its PLAN.md), from the first release.
 - **Opt-out and tests.** `DOCDIF_NO_UPDATE_CHECK` (not empty, not `0`)
   skips cache and network. `DOCDIF_RELEASE_ORIGIN` replaces github.com in
   debug builds only, and is asked without a proxy.
-- **No `upgrade` command**, unlike pptdif: the advisory names the release
-  page or the `cargo install` command. A build does not know which it came
-  from, so on Windows x64 it names both.
+- **Update path.** The advisory names the one for this build: `docdif
+  upgrade` for a release archive's, `cargo install ... --tag` for one from
+  source.
+
+## Upgrade
+
+The owner asked on 2026-12-14 for the first release to have an update
+feature like darty's, which replaces the earlier decision to have no
+`upgrade` command. It is in from v0.0.1, so no release has to be replaced
+by hand. `crates/docdif-cli/src/upgrade.rs` is ported from pptdif at
+`206b5c0` ("Upgrade" in its PLAN.md), which follows darty's
+`plans/cli-upgrade.md`.
+
+- **Which builds.** The release workflow sets `DOCDIF_ARCHIVE_TARGET` when
+  it builds the archive, and only such a build replaces itself. One from
+  source fails with `unmanaged_installation` before any request, so
+  `upgrade` never replaces an executable cargo manages. `docdif version`
+  reports `installation`: `release_archive` or `source`.
+- **Trust.** The latest release's manifest (15 s), then
+  `releases/download/<tag>/docdif-<tag>-<target>.zip` (64 MiB, 300 s). The
+  manifest must name exactly that archive, its SHA-256 must match the bytes,
+  and the staged executable must print `docdif <version>` within 60 s
+  (antivirus checks it first: 2 to 7 s were observed, so pptdif's 10 s is
+  close). The hash comes from the same release, so it proves the download
+  whole, not who made it; that rests on GitHub, HTTPS, and the
+  maintainer-only workflow.
+- **Archive rule.** One folder, `docdif-<tag>-<target>`, holding
+  `docdif.exe` and otherwise only regular files ending in `.md`, `.txt`, or
+  `.html`; at most 32 entries of at most 128 MiB each. Only the executable is
+  extracted. An exact list of files, as pptdif has, would keep v0.0.1 from
+  ever upgrading to a release that adds a document. Ignoring whatever else
+  is there would be worse: were a later docdif to need a library beside it,
+  v0.0.1 would install half of it. It refuses that archive instead.
+- **Replacement.** Staged as `.ddnew.exe` beside the executable, a name no
+  longer than `docdif.exe` since Windows starts no program at a path of 260
+  characters, and refused when its real path is elsewhere (a packaged app's
+  shell redirecting writes). Started through a symbolic link, docdif
+  replaces the file the link leads to. Windows renames the running
+  executable to `.docdif-old-<pid>.exe` and moves the new one in; Unix keeps
+  a hard link and renames over it. A failed move puts the old one back, or
+  fails with `upgrade_recovery_required` naming the rename that does. On
+  Windows each move waits for an antivirus or indexer to let go of the file:
+  10 s, and 30 s to put the old one back. Failures carry the system's error.
+  The next upgrade removes leftovers.
+- **Concurrency.** `.docdif-upgrade.lock` beside the executable, held with
+  `File::try_lock` (the reason for Rust 1.89) from before the manifest is
+  read, so an upgrade cannot install an older release than one it waited
+  for. A second one fails with `upgrade_in_progress`.
+- **What later releases must keep,** because released docdifs rely on it:
+  the manifest's address, `version`, `tag`, and `targets` with `target`,
+  `archive`, and `sha256`; the archive's name; the archive rule; plain
+  `v<major>.<minor>.<patch>` tags; `docdif <version>` as the whole of
+  `--version`; and `DOCDIF_ARCHIVE_TARGET` in the build (the smoke test
+  checks it). A release that cannot needs an upgrade by hand, or one in
+  between that understands both. The workflow packs the files it lists, and
+  a test holds that list to the archive rule.
+- **Different from pptdif:** the archive rule; the 60 s above; the waits,
+  system errors, links, and short staged name under "Replacement"; the proxy
+  rules of the update check; `version` also keeps `contract`; and removing
+  leftovers spares the running executable.
+- **Different from darty:** no installers and no receipts, so the
+  executable may be moved or renamed and still upgrades in place; and no
+  progress on stderr, which the process contract keeps empty.
+- **Tests.** Debug builds honour `DOCDIF_FIXTURE_ARCHIVE_TARGET` and
+  `DOCDIF_FIXTURE_VERSION`, so `tests/upgrade.rs` has a copied executable
+  pose as an older archive build. Rehearsed on Windows 11 on 2026-12-14:
+  a marked build of 0.0.1 replaced itself, while running, with one of 0.0.2
+  packed by the workflow's own steps plus a document 0.0.1 does not know,
+  from a local origin; the next `upgrade` removed the old executable. No
+  real release has been upgraded (TODO.md).
 
 ## HTML report
 
@@ -342,7 +413,7 @@ pedantic, tests, and a CLI smoke run.
     structure test asserts no external URLs.
 - **M5 Skill and release.**
   - The `docdif` agent skill with evals, the Windows x64 release workflow,
-    and update checks.
+    update checks, and `docdif upgrade`.
 - **After v1, in this order unless real use says otherwise:** formatting
   through the style chain (opt-in, as xldif's `--formats`), comments, a
   redline `.docx` produced by Word, then PDF.

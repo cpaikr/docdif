@@ -221,7 +221,7 @@ fn bad_arguments_to_a_command_exit_2_and_point_to_its_help() {
 
 #[test]
 fn every_help_is_plain_text_with_examples() {
-    for command in ["inspect", "text", "revisions", "compare", "version"] {
+    for command in ["inspect", "text", "revisions", "compare", "version", "upgrade"] {
         for args in [vec![command, "--help"], vec!["help", command]] {
             let run = docdif(&args);
             assert_eq!(run.code, 0, "{args:?}");
