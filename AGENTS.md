@@ -62,7 +62,7 @@
   `v<major>.<minor>.<patch>`, for a commit on `main`, matching the workspace
   version in `Cargo.toml`, the version authority. Never push a
   tag, create a release, or run that workflow as part of ordinary work.
-- To release: set the version in `Cargo.toml` (v0.0.1 is already set), run
+- To release: set the version in `Cargo.toml`, run
   `cargo update --workspace` so `Cargo.lock` carries it, commit both to
   `main`, then push the `v*` tag for that commit.
 - Released docdifs upgrade themselves to the new archive by the rules they
