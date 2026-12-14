@@ -41,6 +41,11 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// The command failed: exit status 1.
+    pub fn new(code: &'static str, message: impl Into<String>, hint: Option<String>) -> Self {
+        Self { code, message: message.into(), hint, usage: false }
+    }
+
     /// The arguments could not be parsed: exit status 2.
     pub fn usage(message: String, hint: String) -> Self {
         Self { code: "invalid_invocation", message, hint: Some(hint), usage: true }

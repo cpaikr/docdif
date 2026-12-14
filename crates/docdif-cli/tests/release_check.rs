@@ -108,7 +108,8 @@ impl Fixture {
             .env("ALL_PROXY", "http://127.0.0.1:9")
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
-            .env_remove("DOCDIF_NO_UPDATE_CHECK");
+            .env_remove("DOCDIF_NO_UPDATE_CHECK")
+            .env_remove("DOCDIF_FIXTURE_ARCHIVE_TARGET");
         command
     }
 
@@ -238,8 +239,7 @@ fn update_notice_is_advisory_and_leaves_the_primary_result_unchanged() {
     assert_eq!(advisory["check"]["freshness"], "fresh");
     let message = advisory["message"].as_str().unwrap();
     assert!(message.contains(&format!("--tag v{latest} docdif-cli")), "{message}");
-    let page = format!("https://github.com/cpaikr/docdif/releases/tag/v{latest}");
-    assert_eq!(message.contains(&page), target().is_some(), "{message}");
+    assert!(!message.contains("docdif upgrade"), "a source build cannot: {message}");
     assert_eq!(fixture.requests(), 1);
 
     let unchecked = success(&fixture.compare().env("DOCDIF_NO_UPDATE_CHECK", "1").output().unwrap());
@@ -249,6 +249,11 @@ fn update_notice_is_advisory_and_leaves_the_primary_result_unchanged() {
     let cached = success(&fixture.compare().output().unwrap());
     assert_eq!(cached["advisories"][0]["code"], "update_available");
     assert_eq!(fixture.requests(), 1);
+
+    // A release archive's executable is told to upgrade itself.
+    let archived = success(&fixture.compare().env("DOCDIF_FIXTURE_ARCHIVE_TARGET", ARCHIVE_TARGET).output().unwrap());
+    let message = archived["advisories"][0]["message"].as_str().unwrap();
+    assert!(message.contains("`docdif upgrade`") && !message.contains("cargo"), "{message}");
 
     // A comparison written to a file carries it on its summary envelope.
     let written = success(

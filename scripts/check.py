@@ -53,6 +53,9 @@ errors: list[str] = []
 # A comparison would otherwise ask GitHub for the latest release; the CLI's
 # own tests cover that against a local origin. Every run below inherits it.
 os.environ["DOCDIF_NO_UPDATE_CHECK"] = "1"
+# The skill check runs `docdif upgrade`, which only a source build refuses.
+for name in ("DOCDIF_ARCHIVE_TARGET", "DOCDIF_FIXTURE_ARCHIVE_TARGET"):
+    os.environ.pop(name, None)
 
 
 def fail(msg: str) -> None:
@@ -106,6 +109,10 @@ def cli_smoke() -> None:
     env = envelope(version)
     if version.returncode != 0 or not env.get("ok") or env.get("metadata", {}).get("tool") != "docdif":
         fail("smoke: docdif version is not a JSON success")
+    upgrade = subprocess.run([str(EXE), "upgrade"], capture_output=True)
+    refusal = envelope(upgrade).get("error") or {}
+    if env.get("result", {}).get("installation") != "source" or refusal.get("code") != "unmanaged_installation":
+        fail("smoke: a source build would replace itself")
     if len(errors) == before:
         print("ok   cli smoke")
 
@@ -164,7 +171,7 @@ def known_words() -> tuple[set[str], set[str]]:
                     snake if style == "snake_case" else first + "".join(w.capitalize() for w in rest)
                 )
         names |= set(re.findall(r'"([a-z]+(?:[A-Z][a-z]+)*)"', source))
-    for command in ((), ("inspect",), ("text",), ("revisions",), ("compare",), ("version",)):
+    for command in ((), ("inspect",), ("text",), ("revisions",), ("compare",), ("version",), ("upgrade",)):
         names |= set(re.findall(r"[A-Za-z]+", help_text(*command)))
     return codes, names | codes
 

@@ -18,7 +18,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     env:
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
       TARGET: x86_64-pc-windows-msvc
       DOCDIF_NO_UPDATE_CHECK: '1'
     steps:
@@ -46,26 +46,33 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      - name: Set up Rust 1.88
+      - name: Set up Rust 1.89
         shell: bash
-        run: rustup toolchain install 1.88.0 --profile minimal --target "$TARGET"
+        run: rustup toolchain install 1.89.0 --profile minimal --target "$TARGET"
       - name: Test
         shell: bash
         run: cargo test --workspace --locked
       - name: Build
         shell: bash
         # The C runtime is linked in, so docdif.exe runs on a Windows
-        # without the Visual C++ redistributable.
+        # without the Visual C++ redistributable. DOCDIF_ARCHIVE_TARGET marks
+        # it as a release archive's, the only kind `docdif upgrade` replaces
+        # (crates/docdif-cli/src/upgrade.rs). Only this step sets it: the
+        # tests expect a source build.
         env:
+          DOCDIF_ARCHIVE_TARGET: ${{ env.TARGET }}
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked --target "$TARGET" -p docdif-cli
       - name: Smoke test
         shell: bash
-        # The version users will see, and a comparison of a Word-saved
-        # document with itself as it was before its tracked changes.
+        # The version users will see, the mark `docdif upgrade` needs (without
+        # it, this release could never upgrade itself), and a comparison of a
+        # Word-saved document with itself as it was before its tracked
+        # changes.
         run: |
           exe=./target/$TARGET/release/docdif.exe
           test "$("$exe" --version)" = "docdif ${GITHUB_REF_NAME#v}"
+          "$exe" version | grep -q '"installation":"release_archive"'
           doc=fixtures/word/word-tracked.docx
           "$exe" compare "$doc" "$doc" --base-revisions reject --format html -o "$RUNNER_TEMP/report.html"
           grep -q '^<!doctype html>' "$RUNNER_TEMP/report.html"
@@ -78,12 +85,18 @@ jobs:
         # The licences of what docdif.exe links ask that their notices go
         # with it: the crates' from scripts/notices.py, and the standard
         # library's as the toolchain ships them.
+        #
+        # Released docdifs upgrade to this archive by the rules they shipped
+        # with: docdif.exe and, beside it, only .md, .txt, and .html files
+        # (PLAN.md, "Upgrade"). A test reads `files` and holds it to them.
         run: |
+          files=(docdif.exe README.md LICENSE.md THIRD-PARTY-NOTICES.txt RUST-NOTICES.html)
           name=docdif-${GITHUB_REF_NAME}-${TARGET}
           mkdir "$name"
           cp "target/$TARGET/release/docdif.exe" README.md LICENSE.md "$name"/
           python scripts/notices.py "$name/THIRD-PARTY-NOTICES.txt"
           cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$name/RUST-NOTICES.html"
+          diff <(printf '%s\n' "${files[@]}" | sort) <(ls "$name" | sort)
           7z a "$name.zip" "$name" >/dev/null
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

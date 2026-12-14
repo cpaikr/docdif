@@ -7,9 +7,13 @@ holds what is left. Remove an item when it lands.
 
 - **The first release:** the maintainer pushes the tag `v0.0.1` (AGENTS.md,
   "Release"). `release.yml` has never run; check its first run, the
-  archive, and that `docdif version --check` then reports `equal` and
-  `complete`. An earlier check may have cached `no_stable_release` for a
+  archive, that `docdif version --check` then reports `equal` and
+  `complete`, and that the archive's `docdif.exe upgrade --check` reports
+  `up_to_date`. An earlier check may have cached `no_stable_release` for a
   day.
+- **The first real upgrade:** v0.0.1 to the release after it, on Windows.
+  Only local rehearsals have replaced a docdif. Record the result in
+  PLAN.md, "Upgrade".
 - **`.doc`, `.rtf`, and password-protected files through Word:** decided in
   PLAN.md ("File types") but in no milestone and not built. Such inputs fail
   with `unsupported_format` (an `.rtf` with `invalid_archive`), and the
@@ -108,8 +112,8 @@ swapping the texts give different marks. In M2, `xml`'s `Parser` derives
 `Clone` so the reader can re-read a story whose field never ends; the
 siblings need this only if they adopt that rule.
 
-`release_check.rs` came from pptdif `716fa69` in M5. It keeps the request
-in the same file and has no `upgrade` to point at; the design is the same.
+`release_check.rs` came from pptdif `716fa69` in M5, and `upgrade.rs` and
+`http.rs` from `206b5c0`; the design is the same.
 Its tests that the request and the cache say nothing of the compared files,
 and that an oversized manifest is refused, are not in pptdif. Likely needed
 there too, from M5's review: `version --check` asks during the cooldown; a
@@ -120,7 +124,12 @@ by one `gh release create --verify-tag`, so a re-run is safe. From its
 CodeRabbit review: the release archive carries the linked libraries'
 licence notices (`scripts/notices.py`); a check is reported as of its end,
 not its start; the cache read is capped; saving uses a new temporary name
-and leaves an entry that is not a regular file alone.
+and leaves an entry that is not a regular file alone. From the port of
+`upgrade`: pptdif's accepts only an archive of exactly its three files, so
+its released versions cannot upgrade to one that adds the licence notices;
+removing leftovers spares the running executable; the new executable has 60
+seconds to report its version, not 10, for a slow antivirus; a lock held elsewhere, a
+failed swap, and a download that is no program are tested.
 
 ## Verification
 

@@ -21,10 +21,11 @@ same-file.workspace = true
 tempfile.workspace = true
 humantime.workspace = true
 ureq.workspace = true
+sha2.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 docdif-fixtures.workspace = true
-zip.workspace = true

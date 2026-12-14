@@ -1,14 +1,12 @@
 //! Cached, advisory comparison of the running docdif with its latest GitHub
 //! release.
 //!
-//! Ported from pptdif at `716fa69`, whose own came from darty v0.6.3. What
-//! differs: docdif has no `upgrade`, so the request is made here rather
-//! than in a shared `http` module, and an advisory names the release page
-//! or the cargo command. A check never installs anything and never changes
-//! command success or the primary result. Nothing about the compared
-//! documents is in the request or the cache. Release evidence is cached;
-//! the comparison is recomputed from the running version on every check, so
-//! a replaced executable is compared correctly at once.
+//! Ported from pptdif at `716fa69`, whose own came from darty v0.6.3. A
+//! check never installs anything (`docdif upgrade` does, on request) and
+//! never changes command success or the primary result. Nothing about the
+//! compared documents is in the request or the cache. Release evidence is
+//! cached; the comparison is recomputed from the running version on every
+//! check, so a replaced executable is compared correctly at once.
 
 use std::{
     fmt,
@@ -21,7 +19,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const CURRENT_VERSION: &str = crate::VERSION;
+use crate::http::{self, GetError};
+
+pub const CURRENT_VERSION: &str = crate::VERSION;
 
 /// The release archive target of this build: the Rust target triple the
 /// release workflow builds (`TARGET` in `.github/workflows/release.yml`).
@@ -33,13 +33,15 @@ pub const TARGET: Option<&str> = if cfg!(all(target_os = "windows", target_arch 
 };
 
 const RELEASE_ORIGIN: &str = "https://github.com";
-const REPOSITORY: &str = "https://github.com/cpaikr/docdif";
+pub const REPOSITORY: &str = "https://github.com/cpaikr/docdif";
 // GitHub's documented latest-release asset link. It is served by github.com
 // and the release asset host, not the REST API, so the unauthenticated API
 // limit (60 requests an hour per address) does not apply. GitHub's latest
 // release is never a draft or a prerelease.
-const LATEST_MANIFEST_PATH: &str = "/cpaikr/docdif/releases/latest/download/release-manifest.json";
-const RELEASE_PAGE_PREFIX: &str = "https://github.com/cpaikr/docdif/releases/tag/";
+pub const LATEST_MANIFEST_PATH: &str = "/cpaikr/docdif/releases/latest/download/release-manifest.json";
+/// Where a tagged release's assets download from, followed by `<tag>/<file>`.
+pub const DOWNLOAD_PATH_PREFIX: &str = "/cpaikr/docdif/releases/download/";
+pub const RELEASE_PAGE_PREFIX: &str = "https://github.com/cpaikr/docdif/releases/tag/";
 /// Replaces the release origin in debug builds only, so tests can serve
 /// release data locally; release builds always ask GitHub over HTTPS.
 const ORIGIN_OVERRIDE: &str = "DOCDIF_RELEASE_ORIGIN";
@@ -65,14 +67,14 @@ const MAX_CACHE_BYTES: u64 = 64 << 10;
 /// identities are deliberately unrepresentable: they are not stable releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-struct Version {
+pub struct Version {
     major: u64,
     minor: u64,
     patch: u64,
 }
 
 impl Version {
-    fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split('.');
         let mut component = || {
             parts
@@ -256,6 +258,11 @@ impl Settings {
             cache_directory: cache_directory(),
         }
     }
+}
+
+/// The release origin and whether requests to it must stay on HTTPS.
+pub fn release_origin() -> (String, bool) {
+    origin_override().map_or_else(|| (RELEASE_ORIGIN.to_owned(), true), |origin| (origin, false))
 }
 
 /// A debug build's local release origin, which replaces github.com and
@@ -481,23 +488,16 @@ fn cargo_install(version: Version) -> String {
 }
 
 impl ReleaseCheck {
-    /// How to move to the latest release. A build does not know whether it
-    /// came from an archive, so a platform that has one is told both ways.
+    /// How to move to the latest release: the way this build was installed.
     /// The installation guide owns the details.
-    fn update_help(&self, latest: Version) -> String {
-        let cargo = cargo_install(latest);
-        match (self.target, &self.release_url) {
-            (Some(_), Some(page)) => {
-                format!(
-                    "Download its archive from {page} and replace this executable, or, if built from source, run `{cargo}`."
-                )
-            }
-            _ => format!("Rebuild it from source: `{cargo}`."),
+    fn update_help(latest: Version) -> String {
+        if crate::upgrade::archive_target().is_some() {
+            "Run `docdif upgrade` to install it.".to_owned()
+        } else {
+            format!("Rebuild it from source: `{}`.", cargo_install(latest))
         }
     }
 
-    /// One advisory entry, omitted for fresh equal, ahead, and no-release
-    /// results.
     fn advisory(&self) -> Option<Value> {
         let stale_note = match (self.freshness, self.age_seconds) {
             (Freshness::Stale, Some(age)) => {
@@ -517,7 +517,7 @@ impl ReleaseCheck {
                 "update_available",
                 format!(
                     "docdif {latest} is available; this is {CURRENT_VERSION}. {}{stale_note}",
-                    self.update_help(latest)
+                    Self::update_help(latest)
                 ),
             ),
             (Some(Comparison::Newer), _, Some(latest)) => (
@@ -592,41 +592,14 @@ fn fetch_evidence(url: &str, https_only: bool, now: Timestamp) -> Result<Evidenc
     Ok(Evidence { observed_at: now, latest: Some(assess_release(&manifest, TARGET)?) })
 }
 
-/// GETs the manifest, following GitHub's redirect to its asset host;
-/// `None` when it answers 404. The request says nothing but docdif's
-/// version. Only a debug build's local test origin passes
-/// `https_only: false`, and it is asked directly: through a proxy the
-/// request would leave the machine.
+/// GETs the manifest; `None` when GitHub answers 404.
 fn fetch_manifest(url: &str, https_only: bool) -> Result<Option<Vec<u8>>, String> {
-    let tls = ureq::tls::TlsConfig::builder()
-        // The operating system's trust store, so TLS-inspecting proxies
-        // trusted there work too.
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    let agent = ureq::Agent::config_builder()
-        .proxy(if https_only { ureq::Proxy::try_from_env() } else { None })
-        .user_agent(concat!("docdif/", env!("CARGO_PKG_VERSION")))
-        // Never follow a redirect off TLS.
-        .https_only(https_only)
-        .http_status_as_error(false)
-        .timeout_global(Some(REFRESH_BUDGET))
-        .tls_config(tls)
-        .build()
-        .new_agent();
-    let mut response = agent.get(url).call().map_err(|_| "The release manifest request failed.".to_owned())?;
-    match response.status().as_u16() {
-        404 => Ok(None),
-        200..=299 => {
-            let body = response.body_mut().with_config().limit(MAX_MANIFEST_BYTES).read_to_vec();
-            body.map(Some).map_err(|error| match error {
-                ureq::Error::BodyExceedsLimit(_) => {
-                    format!("The release manifest exceeds {MAX_MANIFEST_BYTES} bytes.")
-                }
-                _ => "The release manifest response was interrupted.".to_owned(),
-            })
-        }
-        status => Err(format!("The release manifest request returned HTTP {status}.")),
-    }
+    http::get(url, https_only, REFRESH_BUDGET, MAX_MANIFEST_BYTES).map_err(|error| match error {
+        GetError::Request => "The release manifest request failed.".to_owned(),
+        GetError::Status(status) => format!("The release manifest request returned HTTP {status}."),
+        GetError::TooLarge => format!("The release manifest exceeds {MAX_MANIFEST_BYTES} bytes."),
+        GetError::Interrupted => "The release manifest response was interrupted.".to_owned(),
+    })
 }
 
 /// The release a manifest describes, assessed for `target`.

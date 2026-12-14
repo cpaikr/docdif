@@ -121,11 +121,15 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   helpers only pptdif uses, hence its `dead_code` allowance in `lib.rs`.
 - [`crates/docdif-cli`](crates/docdif-cli/src/main.rs) parses arguments
   (clap), runs one command, and writes one stdout document
-  ([envelope.rs](crates/docdif-cli/src/envelope.rs)). It holds docdif's
-  only network access, the cached, advisory update check in
-  [release_check.rs](crates/docdif-cli/src/release_check.rs) (PLAN.md,
-  "Update checks"), ported from pptdif at `716fa69`. docdif starts no other
-  program: converting a `.doc` through Word is planned, not built
+  ([envelope.rs](crates/docdif-cli/src/envelope.rs)). docdif reaches
+  the network only through [http.rs](crates/docdif-cli/src/http.rs), for
+  GitHub release files: the cached, advisory update check in
+  [release_check.rs](crates/docdif-cli/src/release_check.rs) (ported from
+  pptdif at `716fa69`), and the explicit self-replacement in
+  [upgrade.rs](crates/docdif-cli/src/upgrade.rs) (from `206b5c0`), which
+  only a release archive's build performs (PLAN.md, "Update checks" and
+  "Upgrade"). The one other program docdif starts is the new executable an
+  upgrade downloaded, to read its version. Converting a `.doc` through Word is planned, not built
   ([TODO.md](TODO.md)).
 - [`crates/docdif-fixtures`](crates/docdif-fixtures/src/lib.rs) assembles
   synthetic documents from hand-written XML parts (body, styles,
@@ -152,9 +156,14 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   one.
 - **No Word in results.** JSON results never depend on Word being
   installed; it serves as a test oracle only.
+- **Upgrades are explicit and leave a working docdif.** Only `docdif
+  upgrade` writes an executable, only in a release archive's build, and only
+  after the archive's SHA-256 and the new executable's version check out; a
+  failed swap puts the old one back. `tests/upgrade.rs` checks this on a
+  running executable.
 - **No document leaves the machine.** Nothing about a document is in the
   update check's request or its cache; `tests/release_check.rs` checks
-  both. The whole of docdif's network behaviour is described in one place,
+  both. An upgrade reads no document. The whole of docdif's network behaviour is described in one place,
   ["Network use"](skills/docdif/references/installation.md#network-use).
 - **Bounded reads.** Every archive read is capped (`Limits`), so a hostile
   file fails with `invalid_archive`; the reader caps records too, and the
@@ -193,7 +202,10 @@ Contract version 1, shared in shape with xldif and pptdif:
 - `error.code` values are stable: `file_not_found`, `invalid_archive`,
   `unsupported_format`, `invalid_xml`, `invalid_argument`,
   `output_exists`, `io_error`, `format_mismatch`, `invalid_invocation`,
-  `internal_error`.
+  `internal_error`. `upgrade` alone adds `unmanaged_installation`,
+  `release_unavailable`, `release_invalid`, `release_incomplete`,
+  `verification_failed`, `version_uncomparable`, `upgrade_in_progress`,
+  `upgrade_failed`, and `upgrade_recovery_required`.
 - A success may carry `advisories`, a list of `{code, message, check}`
   notices about docdif itself (a newer release, or a problem checking for
   one), apart from `result` and `warnings`. The key is omitted when there
@@ -216,7 +228,9 @@ Contract version 1, shared in shape with xldif and pptdif:
   it is `invalid_argument`, as in the siblings. `--limit` does not apply to
   it, so `listed` then counts every change of the kinds asked for.
 - M5 added, also without one: `advisories`, and `version --check` with
-  `result.releaseCheck`.
+  `result.releaseCheck`. With `upgrade` came the command's own result
+  (`status`, `currentVersion`, `latestVersion`, `target`, `releaseUrl`,
+  `executable`) and `version`'s `target` and `installation`.
 - `compare -o FILE` writes the result alone (indented JSON, the text
   listing, or the report) to the file, and stdout carries the envelope with a summary
   and the output path as given. The output is never an input, even with
