@@ -8,8 +8,8 @@ its side-by-side HTML report. Word (`.docx`, `.docm`) comes first, then
 PDF, HWP, and HWPX. It does not need Word. A legacy `.doc`, an `.rtf`, or
 a password-protected file is refused: save it from Word as `.docx` first.
 
-**Status:** the planned v1 (M0 to M5) is built; no release is published
-yet. The body of a Word document (paragraphs, tables, tracked changes), its
+**Status:** the planned v1 (M0 to M5) is built; v0.0.1 is the first
+release. The body of a Word document (paragraphs, tables, tracked changes), its
 footnotes and endnotes, headers and footers, text boxes, pictures, and
 sections are read and compared, numbered paragraphs carry the label Word
 shows (제3조, 1.1, (a)), and what Word recomputes (page numbers, tables of

@@ -48,15 +48,18 @@ Status:
   outline, Korean key events, narrow and print layouts. No report of a
   real document has been looked at (TODO.md).
 - M5 done on 2026-12-14: the agent skill with evals on an invented pair of
-  contracts, the release workflow, and update checks. The workflow has not
-  run: its scripts were run locally on a dummy archive. A fresh agent
+  contracts, the release workflow, and update checks. A fresh agent
   passed the first six evals; the seventh (a sent draft with its own
   tracked changes) came out of that review and has not been tried
   (TODO.md).
 - `docdif upgrade` added on 2026-12-14, before the first release: the owner
   asked for v0.0.1 to update itself as darty does. See "Upgrade".
-- Next action: the maintainer pushes the tag `v0.0.1` when ready
-  (AGENTS.md, "Release"). Then the work under "After v1", in its order.
+- v0.0.1 released on 2026-12-14, the first run of `release.yml`. The
+  published archive matched its manifest's digest, and its `docdif.exe`
+  reported `release_archive`, `version --check` as `equal` and `complete`,
+  `upgrade` as `up_to_date`, and compared the evals' demo pair.
+- Next action: the work under "After v1", in its order. The owner set
+  aside trying docdif on real documents for now (TODO.md).
 
 ## Decisions
 

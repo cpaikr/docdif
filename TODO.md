@@ -5,12 +5,6 @@ holds what is left. Remove an item when it lands.
 
 ## Next
 
-- **The first release:** the maintainer pushes the tag `v0.0.1` (AGENTS.md,
-  "Release"). `release.yml` has never run; check its first run, the
-  archive, that `docdif version --check` then reports `equal` and
-  `complete`, and that the archive's `docdif.exe upgrade --check` reports
-  `up_to_date`. An earlier check may have cached `no_stable_release` for a
-  day.
 - **The first real upgrade:** v0.0.1 to the release after it, on Windows.
   Only local rehearsals have replaced a docdif. Record the result in
   PLAN.md, "Upgrade".
