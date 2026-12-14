@@ -314,13 +314,17 @@ by hand. `crates/docdif-cli/src/upgrade.rs` is ported from pptdif at
   ever upgrading to a release that adds a document. Ignoring whatever else
   is there would be worse: were a later docdif to need a library beside it,
   v0.0.1 would install half of it. It refuses that archive instead.
-- **Replacement.** Staged as `.docdif-new-<pid>.exe` beside the executable,
-  and refused when its real path is elsewhere (a packaged app's shell
-  redirecting writes). Windows renames the running executable to
-  `.docdif-old-<pid>.exe` and moves the new one in; Unix keeps a hard link
-  and renames over it. A failed move puts the old one back, or fails with
-  `upgrade_recovery_required` naming the rename that does. The next upgrade
-  removes leftovers.
+- **Replacement.** Staged as `.ddnew.exe` beside the executable, a name no
+  longer than `docdif.exe` since Windows starts no program at a path of 260
+  characters, and refused when its real path is elsewhere (a packaged app's
+  shell redirecting writes). Started through a symbolic link, docdif
+  replaces the file the link leads to. Windows renames the running
+  executable to `.docdif-old-<pid>.exe` and moves the new one in; Unix keeps
+  a hard link and renames over it. A failed move puts the old one back, or
+  fails with `upgrade_recovery_required` naming the rename that does. On
+  Windows each move waits for an antivirus or indexer to let go of the file:
+  10 s, and 30 s to put the old one back. Failures carry the system's error.
+  The next upgrade removes leftovers.
 - **Concurrency.** `.docdif-upgrade.lock` beside the executable, held with
   `File::try_lock` (the reason for Rust 1.89) from before the manifest is
   read, so an upgrade cannot install an older release than one it waited
@@ -333,7 +337,8 @@ by hand. `crates/docdif-cli/src/upgrade.rs` is ported from pptdif at
   checks it). A release that cannot needs an upgrade by hand, or one in
   between that understands both. The workflow packs the files it lists, and
   a test holds that list to the archive rule.
-- **Different from pptdif:** the archive rule; the 60 s above; the proxy
+- **Different from pptdif:** the archive rule; the 60 s above; the waits,
+  system errors, links, and short staged name under "Replacement"; the proxy
   rules of the update check; `version` also keeps `contract`; and removing
   leftovers spares the running executable.
 - **Different from darty:** no installers and no receipts, so the

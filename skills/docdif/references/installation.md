@@ -47,10 +47,13 @@ When an upgrade fails, `error.message` says whether the installation was
 left as it was. `release_unavailable` is usually the connection, and
 `upgrade_in_progress` another upgrade in the same folder. `upgrade_failed`
 in a folder the user may not write to (such as one under Program Files)
-needs a terminal that may. `upgrade_recovery_required` names the one rename
-that restores docdif. When an upgrade was killed and `docdif.exe` is
-missing, rename the `.docdif-old-<pid>.exe` beside it back to `docdif.exe`.
-Otherwise leave that file alone: the next upgrade removes it.
+needs a terminal that may, or docdif moved to another folder; when another
+program, such as an antivirus, held the file, run it again.
+`upgrade_recovery_required` names the one rename that restores docdif. When
+an upgrade was killed and the executable is missing, rename the
+`.docdif-old-<pid>.exe` in its folder to the name it had (`docdif.exe`,
+unless the user renamed it). Otherwise leave that file alone: the next
+upgrade removes it.
 
 `docdif version --check` asks GitHub for the latest release and reports on
 it in `result.releaseCheck`:

@@ -156,11 +156,14 @@ skills/docdif ──(docdif …; JSON on stdout)──► crates/docdif-cli ─�
   one.
 - **No Word in results.** JSON results never depend on Word being
   installed; it serves as a test oracle only.
-- **Upgrades are explicit and leave a working docdif.** Only `docdif
-  upgrade` writes an executable, only in a release archive's build, and only
-  after the archive's SHA-256 and the new executable's version check out; a
-  failed swap puts the old one back. `tests/upgrade.rs` checks this on a
-  running executable.
+- **Upgrades are explicit and checked first.** Only `docdif upgrade` writes
+  an executable, only in a release archive's build, and only after the
+  archive's SHA-256 and the new executable's version check out. A failed
+  swap puts the old one back. If that fails too
+  (`upgrade_recovery_required`), or the process is killed between the two
+  renames on Windows, the old one is still beside its place under another
+  name, and the user renames it back. `tests/upgrade.rs` upgrades a running
+  executable; the failed swaps are unit tests.
 - **No document leaves the machine.** Nothing about a document is in the
   update check's request or its cache; `tests/release_check.rs` checks
   both. An upgrade reads no document. The whole of docdif's network behaviour is described in one place,

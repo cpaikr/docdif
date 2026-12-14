@@ -113,22 +113,24 @@ swapping the texts give different marks. In M2, `xml`'s `Parser` derives
 siblings need this only if they adopt that rule.
 
 `release_check.rs` came from pptdif `716fa69` in M5, and `upgrade.rs` and
-`http.rs` from `206b5c0`; the design is the same.
-Its tests that the request and the cache say nothing of the compared files,
-and that an oversized manifest is refused, are not in pptdif. Likely needed
-there too, from M5's review: `version --check` asks during the cooldown; a
-missing answer says why; another process's attempt is given 5 seconds;
-tests ask the local origin without a proxy; the release links the C runtime
-statically, takes only plain versions on main, runs the tests, and is made
-by one `gh release create --verify-tag`, so a re-run is safe. From its
-CodeRabbit review: the release archive carries the linked libraries'
-licence notices (`scripts/notices.py`); a check is reported as of its end,
-not its start; the cache read is capped; saving uses a new temporary name
-and leaves an entry that is not a regular file alone. From the port of
-`upgrade`: pptdif's accepts only an archive of exactly its three files, so
-its released versions cannot upgrade to one that adds the licence notices;
-removing leftovers spares the running executable; the new executable has 60
-seconds to report its version, not 10, for a slow antivirus; a lock held elsewhere, a
+`http.rs` from `206b5c0`; the design is the same. Its tests that the request
+and the cache say nothing of the compared files, and that an oversized
+manifest is refused, are not in pptdif. Likely needed there too, from M5's
+review: `version --check` asks during the cooldown; a missing answer says
+why; another process's attempt is given 5 seconds; tests ask the local
+origin without a proxy; the release links the C runtime statically, takes
+only plain versions on main, runs the tests, and is made by one `gh release
+create --verify-tag`, so a re-run is safe. From its CodeRabbit review: the
+release archive carries the linked libraries' licence notices
+(`scripts/notices.py`); a check is reported as of its end, not its start;
+the cache read is capped; saving uses a new temporary name and leaves an
+entry that is not a regular file alone. From the port of `upgrade`: pptdif's
+accepts only an archive of exactly its three files, so its released versions
+cannot upgrade to one that adds the licence notices; removing leftovers
+spares the running executable; the new executable has 60 seconds to report
+its version, not 10, for a slow antivirus; moves wait for a file another
+program holds; failures carry the system's error; a link's target is
+replaced, not the link; the staged name is short; a lock held elsewhere, a
 failed swap, and a download that is no program are tested.
 
 ## Verification

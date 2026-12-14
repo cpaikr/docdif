@@ -12,11 +12,11 @@ use std::{
     env::consts::EXE_SUFFIX,
     io::{Cursor, Read, Write},
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::Duration,
@@ -35,7 +35,7 @@ type Routes = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 /// A local release origin and a copied docdif in a scratch directory.
 struct Fixture {
     origin: String,
-    directory: PathBuf,
+    directory: tempfile::TempDir,
     routes: Routes,
     requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
@@ -44,15 +44,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "docdif-upgrade-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_docdif"), directory.join(format!("docdif{EXE_SUFFIX}"))).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_docdif"), directory.path().join(format!("docdif{EXE_SUFFIX}"))).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -80,7 +73,7 @@ impl Fixture {
     }
 
     fn executable(&self) -> PathBuf {
-        self.directory.join(format!("docdif{EXE_SUFFIX}"))
+        self.directory.path().join(format!("docdif{EXE_SUFFIX}"))
     }
 
     /// Publishes `version` with an archive for `target` holding `executable`;
@@ -103,12 +96,17 @@ impl Fixture {
     /// Runs the copied docdif posing as `version` of a release archive
     /// build, or as a source build when `version` is `None`.
     fn run(&self, version: Option<&str>, args: &[&str]) -> Output {
-        let mut command = Command::new(self.executable());
+        self.run_as(&self.executable(), version, args)
+    }
+
+    /// As [`Self::run`], started by the name `executable`.
+    fn run_as(&self, executable: &Path, version: Option<&str>, args: &[&str]) -> Output {
+        let mut command = Command::new(executable);
         command
             .args(args)
-            .current_dir(&self.directory)
+            .current_dir(self.directory.path())
             .env("DOCDIF_RELEASE_ORIGIN", &self.origin)
-            .env("DOCDIF_CACHE_DIR", self.directory.join("cache"))
+            .env("DOCDIF_CACHE_DIR", self.directory.path().join("cache"))
             .env("DOCDIF_NO_UPDATE_CHECK", "1")
             // The local origin is asked directly; nothing listens here.
             .env("ALL_PROXY", "http://127.0.0.1:9")
@@ -143,7 +141,7 @@ impl Fixture {
 
     /// The scratch files upgrades leave beside the executable.
     fn leftovers(&self, prefix: &str) -> usize {
-        std::fs::read_dir(&self.directory)
+        std::fs::read_dir(self.directory.path())
             .unwrap()
             .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().starts_with(prefix))
             .count()
@@ -153,8 +151,8 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.server.take().unwrap().join().unwrap();
-        let _ = std::fs::remove_dir_all(&self.directory);
+        // A panic here, while a failed test unwinds, would abort the process.
+        let _ = self.server.take().unwrap().join();
     }
 }
 
@@ -242,7 +240,7 @@ fn upgrade_replaces_the_running_executable_after_verifying_it() {
     assert_eq!(upgraded["result"]["status"], "upgraded");
     assert_eq!(upgraded["result"]["releaseUrl"], format!("https://github.com/cpaikr/docdif/releases/tag/v{CURRENT}"));
     assert_eq!(std::fs::read(fixture.executable()).unwrap(), new);
-    assert_eq!(fixture.leftovers(".docdif-new-"), 0);
+    assert_eq!(fixture.leftovers(".ddnew"), 0);
     // Windows keeps the replaced image until a later upgrade removes it.
     assert!(fixture.leftovers(".docdif-old-") <= 1);
 
@@ -258,6 +256,29 @@ fn upgrade_replaces_the_running_executable_after_verifying_it() {
     assert_eq!(fixture.leftovers(".docdif-old-"), 0);
     let ahead = envelope(&fixture.run(Some("999.0.0"), &["upgrade"]), true);
     assert_eq!(ahead["result"]["status"], "ahead");
+}
+
+#[test]
+fn an_upgrade_started_through_a_link_replaces_the_file_it_leads_to() {
+    let fixture = Fixture::new();
+    let new = new_executable();
+    fixture.publish(CURRENT, Some(TARGET), &new, None);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = elsewhere.path().join(format!("docdif{EXE_SUFFIX}"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(fixture.executable(), &link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(fixture.executable(), &link);
+    if cfg!(windows) && made.is_err() {
+        eprintln!("skipped: this account may not create symbolic links");
+        return;
+    }
+    made.unwrap();
+    let upgraded = envelope(&fixture.run_as(&link, Some(OLDER), &["upgrade"]), true);
+    assert_eq!(upgraded["result"]["status"], "upgraded");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "the link stays");
+    assert_eq!(std::fs::read(fixture.executable()).unwrap(), new);
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1, "nothing is left beside the link");
 }
 
 #[test]
@@ -281,7 +302,7 @@ fn a_failed_verification_leaves_the_installation_unchanged() {
     assert_eq!(program["error"]["code"], "verification_failed");
 
     assert_eq!(std::fs::read(fixture.executable()).unwrap(), installed);
-    assert_eq!(fixture.leftovers(".docdif-new-") + fixture.leftovers(".docdif-old-"), 0);
+    assert_eq!(fixture.leftovers(".ddnew") + fixture.leftovers(".docdif-old-"), 0);
 }
 
 #[test]
@@ -289,7 +310,7 @@ fn a_second_upgrade_in_the_same_directory_is_refused_before_any_request() {
     let fixture = Fixture::new();
     let installed = std::fs::read(fixture.executable()).unwrap();
     fixture.publish(CURRENT, Some(TARGET), &new_executable(), None);
-    let lock = std::fs::File::create(fixture.directory.join(".docdif-upgrade.lock")).unwrap();
+    let lock = std::fs::File::create(fixture.directory.path().join(".docdif-upgrade.lock")).unwrap();
     lock.lock().unwrap();
     let refused = envelope(&fixture.run(Some(OLDER), &["upgrade"]), false);
     assert_eq!(refused["error"]["code"], "upgrade_in_progress");

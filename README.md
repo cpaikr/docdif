@@ -83,9 +83,10 @@ to turn checks off. What is contacted, sent, and cached:
 
 `docdif upgrade` runs only when asked. It downloads the latest archive,
 checks it against the SHA-256 in the release manifest, runs the new
-executable to confirm its version, and swaps it in; a failure leaves the
-installed one working. A build from source fails with
-`unmanaged_installation` before any request: update it with cargo.
+executable to confirm its version, and swaps it in. When the swap fails, it
+puts the old executable back; if it cannot, or is killed halfway, one rename
+brings docdif back. A build from source fails with `unmanaged_installation`
+before any request: update it with cargo.
 ["Updating"](skills/docdif/references/installation.md#updating) has the
 details, recovery included.
 

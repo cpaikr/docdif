@@ -19,7 +19,7 @@
 use std::{
     env::consts::EXE_SUFFIX,
     fs::{self, File, TryLockError},
-    io::{Cursor, Read, Write},
+    io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -52,7 +52,11 @@ const DOCUMENT_EXTENSIONS: [&str; 3] = ["md", "txt", "html"];
 /// Six today: the directory and five files.
 const MAX_ARCHIVE_ENTRIES: usize = 32;
 const LOCK_FILE: &str = ".docdif-upgrade.lock";
-const STAGED_PREFIX: &str = ".docdif-new-";
+/// The new executable while it is checked. Not in pptdif, whose name is
+/// longer: Windows starts no program whose path has 260 characters or more,
+/// so this is no longer than `docdif.exe`. One name is enough under the
+/// lock, and cleaning up then removes exactly this file.
+const STAGED_FILE: &str = ".ddnew.exe";
 const BACKUP_PREFIX: &str = ".docdif-old-";
 const MAX_MANIFEST_BYTES: u64 = 64 << 10;
 const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
@@ -62,6 +66,12 @@ const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
 // Antivirus checks a new executable before its first run: 2 to 7 seconds
 // were observed on Windows 11. Not in pptdif, which allows 10.
 const STAGED_VERSION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long to wait for a program, usually an antivirus or an indexer, to
+/// let go of a file. Putting the old executable back matters most. Not in
+/// pptdif, which tries once.
+const SWAP_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const RESTORE_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 30 });
 
 /// The release archive target of this executable, or `None` for a source
 /// build.
@@ -118,6 +128,34 @@ fn unmanaged() -> Failure {
 
 fn unchanged(code: &'static str, message: &str) -> Failure {
     Failure::new(code, format!("{message}; the installation was not changed."), None)
+}
+
+/// An `upgrade_failed` that changed nothing, with what the system said.
+fn failed(message: &str, error: &io::Error, hint: Option<String>) -> Failure {
+    let mut failure = unchanged("upgrade_failed", &format!("{message} ({error})"));
+    failure.hint = hint;
+    failure
+}
+
+/// Whether another program may be holding the file: Windows refuses to
+/// rename or start one opened without sharing (32, 33), or denies access
+/// (5) while one is being scanned or deleted.
+fn may_be_held(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Runs `action`, again while another program may be holding its file, for
+/// at most `patience`.
+fn patiently<T>(patience: Duration, mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match action() {
+            Err(error) if may_be_held(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn get_failure(what: &str, error: GetError) -> Failure {
@@ -277,7 +315,8 @@ impl Installation {
         let target = archive_target().ok_or_else(unmanaged)?;
         let version = running_version()?;
         let executable = std::env::current_exe()
-            .map_err(|_| unchanged("upgrade_failed", "docdif cannot tell where its own executable is"))?;
+            .and_then(|path| linked_file(&path))
+            .map_err(|error| failed("docdif cannot tell where its own executable is", &error, None))?;
         let directory = executable
             .parent()
             .map(Path::to_path_buf)
@@ -299,10 +338,15 @@ impl Installation {
     /// Excludes concurrent upgrades in this directory; released when the
     /// file is dropped or the process exits. The lock file itself stays.
     fn lock(&self) -> Result<File, Failure> {
-        let file =
-            File::options().create(true).truncate(false).write(true).open(self.directory.join(LOCK_FILE)).map_err(
-                |_| unchanged("upgrade_failed", "Could not lock the installation directory for the upgrade"),
-            )?;
+        let cannot = |error: &io::Error| {
+            failed("Could not lock the installation directory for the upgrade", error, self.write_hint(error))
+        };
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.directory.join(LOCK_FILE))
+            .map_err(|error| cannot(&error))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(TryLockError::WouldBlock) => {
@@ -311,10 +355,30 @@ impl Installation {
                 failure.hint = Some("Wait for it to finish, then run docdif --version.".to_owned());
                 Err(failure)
             }
-            Err(TryLockError::Error(_)) => {
-                Err(unchanged("upgrade_failed", "Could not lock the installation directory for the upgrade"))
-            }
+            Err(TryLockError::Error(error)) => Err(cannot(&error)),
         }
+    }
+
+    /// What to do when the installation directory may not be written to.
+    fn write_hint(&self, error: &io::Error) -> Option<String> {
+        (error.kind() == io::ErrorKind::PermissionDenied).then(|| {
+            format!(
+                "Run docdif upgrade from a terminal that may write to {}, or move docdif to a folder you may write to.",
+                self.directory.display()
+            )
+        })
+    }
+
+    /// What to do when a swap failed, in a directory that could be written
+    /// to a moment before.
+    fn swap_hint(&self, error: &io::Error) -> Option<String> {
+        if may_be_held(error) {
+            return Some(
+                "Another program, such as an antivirus or another docdif, may have been using the file: run docdif upgrade again."
+                    .to_owned(),
+            );
+        }
+        self.write_hint(error)
     }
 
     /// Removes what earlier upgrades left behind. Runs under the lock, so no
@@ -329,11 +393,7 @@ impl Installation {
             if entry.path() == self.executable {
                 continue;
             }
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(STAGED_PREFIX) || name.starts_with(BACKUP_PREFIX))
-            {
+            if entry.file_name().to_str().is_some_and(|name| name == STAGED_FILE || name.starts_with(BACKUP_PREFIX)) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -342,7 +402,7 @@ impl Installation {
     /// Stages `executable` beside the installed one, confirms it is
     /// `version`, and swaps it in.
     fn replace(&self, executable: &[u8], version: Version) -> Result<(), Failure> {
-        let staged = self.directory.join(format!("{STAGED_PREFIX}{}{EXE_SUFFIX}", std::process::id()));
+        let staged = self.directory.join(STAGED_FILE);
         let result = self.stage(&staged, executable, version).and_then(|()| self.publish(&staged));
         // Publication moves the staged file; anything left is unused.
         let _ = fs::remove_file(&staged);
@@ -350,8 +410,9 @@ impl Installation {
     }
 
     fn stage(&self, staged: &Path, executable: &[u8], version: Version) -> Result<(), Failure> {
-        write_new(staged, executable)
-            .map_err(|_| unchanged("upgrade_failed", "Could not write the new executable beside the installed one"))?;
+        write_new(staged, executable).map_err(|error| {
+            failed("Could not write the new executable beside the installed one", &error, self.write_hint(&error))
+        })?;
         // A shell started by a packaged Windows app can redirect writes to
         // private storage that other programs cannot see; refuse to replace
         // an executable they would still find unchanged.
@@ -372,13 +433,13 @@ impl Installation {
     /// failure.
     fn publish(&self, staged: &Path) -> Result<(), Failure> {
         let backup = self.directory.join(format!("{BACKUP_PREFIX}{}{EXE_SUFFIX}", std::process::id()));
-        set_aside(&self.executable, &backup)
-            .map_err(|_| unchanged("upgrade_failed", "Could not move the installed executable aside"))?;
-        if fs::rename(staged, &self.executable).is_err() {
-            return Err(self.restore(&backup, "Could not move the new executable into place"));
+        patiently(SWAP_PATIENCE, || set_aside(&self.executable, &backup))
+            .map_err(|error| failed("Could not move the installed executable aside", &error, self.swap_hint(&error)))?;
+        if let Err(error) = patiently(SWAP_PATIENCE, || fs::rename(staged, &self.executable)) {
+            return Err(self.restore(&backup, "Could not move the new executable into place", &error));
         }
-        if sync_directory(&self.directory).is_err() {
-            return Err(self.restore(&backup, "Could not make the replacement durable"));
+        if let Err(error) = sync_directory(&self.directory) {
+            return Err(self.restore(&backup, "Could not make the replacement durable", &error));
         }
         // Windows cannot delete the running image until this process exits;
         // a later upgrade removes it.
@@ -386,16 +447,20 @@ impl Installation {
         Ok(())
     }
 
-    fn restore(&self, backup: &Path, cause: &str) -> Failure {
-        if fs::rename(backup, &self.executable).is_ok() {
+    fn restore(&self, backup: &Path, message: &str, cause: &io::Error) -> Failure {
+        let Err(error) = patiently(RESTORE_PATIENCE, || fs::rename(backup, &self.executable)) else {
             // Renaming a hard link over another link to the same file
             // succeeds without removing it.
             let _ = fs::remove_file(backup);
-            return Failure::new("upgrade_failed", format!("{cause}; the previous executable was restored."), None);
-        }
+            return Failure::new(
+                "upgrade_failed",
+                format!("{message} ({cause}); the previous executable was restored."),
+                self.swap_hint(cause),
+            );
+        };
         Failure::new(
             "upgrade_recovery_required",
-            format!("{cause}, and the previous executable could not be put back."),
+            format!("{message} ({cause}), and the previous executable could not be put back ({error})."),
             Some(format!(
                 "To recover, rename {} to {}, or download the release archive again.",
                 backup.display(),
@@ -403,6 +468,27 @@ impl Installation {
             )),
         )
     }
+}
+
+/// The file at `path`, or the one a link there leads to: replacing the link
+/// would leave that file as it was. Linked folders need nothing, since the
+/// file in them is the same one.
+fn linked_file(path: &Path) -> io::Result<PathBuf> {
+    if !fs::symlink_metadata(path)?.is_symlink() {
+        return Ok(path.to_owned());
+    }
+    fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+/// Windows resolves a link to a `\\?\` path, which other programs may not
+/// take from the result or a hint; the usual form, when it names the same
+/// file.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let usual = path.to_str().and_then(|text| {
+        let rest = text.strip_prefix(r"\\?\")?;
+        Some(PathBuf::from(rest.strip_prefix(r"UNC\").map_or_else(|| rest.to_owned(), |share| format!(r"\\{share}"))))
+    });
+    usual.filter(|usual| fs::canonicalize(usual).is_ok_and(|same| same == path)).unwrap_or(path)
 }
 
 fn running_version() -> Result<Version, Failure> {
@@ -472,7 +558,7 @@ pub fn run(check: bool) -> Result<Report, Failure> {
 }
 
 /// Creates `path` with `bytes`, flushed to disk; removes it on failure.
-fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -494,13 +580,10 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `--version`.
 fn verify_staged_version(path: &Path, version: Version) -> Result<(), Failure> {
     let invalid = |detail: &str| unchanged("verification_failed", &format!("The downloaded executable {detail}"));
-    let mut child = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| invalid("could not start"))?;
+    let mut command = Command::new(path);
+    command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child =
+        patiently(SWAP_PATIENCE, || command.spawn()).map_err(|error| invalid(&format!("could not start ({error})")))?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let reader = std::thread::spawn(move || {
         let mut output = Vec::new();
@@ -529,7 +612,7 @@ fn verify_staged_version(path: &Path, version: Version) -> Result<(), Failure> {
 
 /// Keeps the installed executable reachable at `backup` for a rollback.
 #[cfg(not(windows))]
-fn set_aside(executable: &Path, backup: &Path) -> std::io::Result<()> {
+fn set_aside(executable: &Path, backup: &Path) -> io::Result<()> {
     // A hard link leaves the installed path in place until the rename
     // replaces it atomically.
     fs::hard_link(executable, backup)
@@ -537,7 +620,7 @@ fn set_aside(executable: &Path, backup: &Path) -> std::io::Result<()> {
 
 /// Keeps the installed executable reachable at `backup` for a rollback.
 #[cfg(windows)]
-fn set_aside(executable: &Path, backup: &Path) -> std::io::Result<()> {
+fn set_aside(executable: &Path, backup: &Path) -> io::Result<()> {
     // Windows cannot overwrite a running image, but it can rename it within
     // its volume.
     fs::rename(executable, backup)
@@ -545,7 +628,7 @@ fn set_aside(executable: &Path, backup: &Path) -> std::io::Result<()> {
 
 /// Makes renames in `directory` durable; Windows has no directory flush.
 #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
-fn sync_directory(directory: &Path) -> std::io::Result<()> {
+fn sync_directory(directory: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(directory)?.sync_all()
@@ -729,16 +812,114 @@ mod tests {
         assert_eq!(files(directory.path()), ["docdif.exe"]);
 
         // When even that fails, the hint names the rename that recovers it.
-        let failure = installation.restore(&directory.path().join("gone.exe"), "Cause");
+        let cause = io::Error::other("why");
+        let failure = installation.restore(&directory.path().join("gone.exe"), "Cause", &cause);
         assert_eq!(failure.code, "upgrade_recovery_required");
+        assert!(failure.message.starts_with("Cause (why), and the previous"), "{}", failure.message);
+        assert!(failure.message.contains("os error 2"), "{}", failure.message);
         let hint = failure.hint.unwrap();
         assert!(hint.contains("gone.exe") && hint.contains("docdif.exe"), "{hint}");
+    }
+
+    /// Opens `path` as a scanner may, so that Windows refuses to rename it,
+    /// and lets go after `time`.
+    #[cfg(windows)]
+    fn hold(path: &Path, time: Duration) -> std::thread::JoinHandle<()> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let file = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(time);
+            drop(file);
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_waited_for() {
+        let moment = Duration::from_millis(700);
+        for held in ["docdif.exe", STAGED_FILE] {
+            let (directory, installation) = installation();
+            let staged = directory.path().join(STAGED_FILE);
+            fs::write(&staged, "new").unwrap();
+            let holder = hold(&directory.path().join(held), moment);
+            installation.publish(&staged).unwrap();
+            assert_eq!(fs::read_to_string(&installation.executable).unwrap(), "new", "{held}");
+            holder.join().unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_long_leaves_the_installed_executable() {
+        // The old executable cannot be moved aside.
+        let (directory, held) = installation();
+        let staged = directory.path().join(STAGED_FILE);
+        fs::write(&staged, "new").unwrap();
+        let holder = hold(&held.executable, SWAP_PATIENCE * 2);
+        let failure = held.publish(&staged).unwrap_err();
+        holder.join().unwrap();
+        assert_eq!(failure.code, "upgrade_failed");
+        assert!(failure.message.contains("os error 32"), "{}", failure.message);
+        assert!(failure.message.ends_with("the installation was not changed."), "{}", failure.message);
+        assert!(failure.hint.unwrap().contains("run docdif upgrade again"));
+        assert_eq!(fs::read_to_string(&held.executable).unwrap(), "installed");
+
+        // The new one cannot be moved in, and the old one is held too, for
+        // longer than a swap waits: putting it back waits longer.
+        let (directory, swapped) = installation();
+        let backup = directory.path().join(".docdif-old-1.exe");
+        fs::rename(&swapped.executable, &backup).unwrap();
+        let holder = hold(&backup, SWAP_PATIENCE + Duration::from_secs(1));
+        let failure = swapped.restore(&backup, "Cause", &io::Error::from_raw_os_error(32));
+        holder.join().unwrap();
+        assert_eq!(failure.code, "upgrade_failed");
+        assert!(failure.message.ends_with("the previous executable was restored."), "{}", failure.message);
+        assert_eq!(fs::read_to_string(&swapped.executable).unwrap(), "installed");
+    }
+
+    #[test]
+    fn a_folder_that_may_not_be_written_to_is_named() {
+        let (directory, installation) = installation();
+        let hint = installation.write_hint(&io::ErrorKind::PermissionDenied.into()).unwrap();
+        assert!(hint.contains(&directory.path().display().to_string()) && hint.contains("move docdif"), "{hint}");
+        assert_eq!(installation.write_hint(&io::ErrorKind::StorageFull.into()), None);
+        assert_eq!(installation.swap_hint(&io::ErrorKind::StorageFull.into()), None);
+    }
+
+    #[test]
+    fn the_staged_name_starts_wherever_the_installed_one_does() {
+        assert!(STAGED_FILE.len() <= ARCHIVE_EXECUTABLE.len());
+    }
+
+    #[test]
+    fn a_link_leads_to_the_file_it_names() {
+        let (directory, installation) = installation();
+        let resolved = fs::canonicalize(&installation.executable).unwrap();
+        let usual = without_verbatim_prefix(resolved.clone());
+        assert!(!usual.display().to_string().starts_with(r"\\?\"), "{}", usual.display());
+        assert_eq!(fs::canonicalize(&usual).unwrap(), resolved);
+        assert_eq!(linked_file(&installation.executable).unwrap(), installation.executable);
+        let link = directory.path().join("link.exe");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&installation.executable, &link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&installation.executable, &link);
+        if cfg!(windows) && made.is_err() {
+            eprintln!("skipped: this account may not create symbolic links");
+            return;
+        }
+        made.unwrap();
+        let file = linked_file(&link).unwrap();
+        assert_eq!(file.file_name().unwrap(), "docdif.exe");
+        assert_eq!(fs::canonicalize(&file).unwrap(), fs::canonicalize(&installation.executable).unwrap());
+        assert!(!file.display().to_string().starts_with(r"\\?\"), "{}", file.display());
     }
 
     #[test]
     fn leftovers_go_but_never_the_running_executable() {
         let (directory, mut installation) = installation();
-        for name in [".docdif-old-1.exe", ".docdif-old-2.exe", ".docdif-new-3.exe", ".docdif-notes.txt"] {
+        for name in [".docdif-old-1.exe", ".docdif-old-2.exe", STAGED_FILE, ".docdif-notes.txt"] {
             fs::write(directory.path().join(name), "x").unwrap();
         }
         installation.executable = directory.path().join(".docdif-old-2.exe");

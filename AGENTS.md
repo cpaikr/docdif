@@ -51,9 +51,9 @@
   `crates/docdif-cli/tests/cli.rs`, library behavior next to the code.
 - No test or script makes a real network request: each run of the CLI sets
   `DOCDIF_NO_UPDATE_CHECK` or a local `DOCDIF_RELEASE_ORIGIN`. `docdif
-  upgrade` ignores the first, so run it only as a source build (which
-  refuses it) or against a local origin. Nothing about
-  a compared document goes into a request or the update cache.
+  upgrade` ignores the first, so run it only against a local origin, or as a
+  source build without `DOCDIF_FIXTURE_ARCHIVE_TARGET`, which refuses it.
+  Nothing about a compared document goes into a request or the update cache.
 
 ## Release
 
