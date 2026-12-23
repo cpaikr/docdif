@@ -94,17 +94,36 @@ holds what is left. Remove an item when it lands.
 
 ## Shared modules
 
-The copies diverged from pptdif `4403b1b` in M0 review (each marked "Not in
-pptdif" in the code); pptdif and xldif likely need the same fixes:
-`textdiff` compares token ids, not strings, in its table; `align` counts
-label length in a gap's work; `package` bounds any reader's size and
-charges rejected reads to the budget; `xml` refuses a second root element
-and quotes attribute values in `describe_rest`. In M1 review, `textdiff`'s
-`Marker::marks` compares the texts in a fixed order and turns the result
-round, because a tie between a shared word and a shared space made
-swapping the texts give different marks. In M2, `xml`'s `Parser` derives
-`Clone` so the reader can re-read a story whose field never ends; the
-siblings need this only if they adopt that rule.
+`package`, `xml`, `align`, `textdiff`, and `error` are one crate now,
+`crates/dif-core` in xldif's repository, with every fix made here (PLAN.md,
+"Relation to xldif and pptdif"). Replace the five copies with
+`dif-core = { git = "https://github.com/cpaikr/xldif", rev = "833a385d5ea0779d61690b09b0bb9459af5e85ff" }`, or a later commit.
+What changes here:
+
+- `Package::open` and `from_bytes` take a `Format` with the words for
+  messages (tool, app, noun, older format, extension) and the crate's
+  `Limits`; `max_records` stays here. `relationships` returns
+  `Relationships`: `get(id)`, `part(kind)`, `iter()`.
+- Ask each part for its root first (`Parser::root`), so that an empty part or
+  one of another kind fails instead of reading as one with nothing in it.
+  Reproduce that on a document before the change.
+- An attribute is a struct with `name`, `value`, and `prefixed`.
+- `Marks` is one list of parts, the two texts read as one. The JSON keeps
+  `marks: {base, other}`: fill it from `ranges(Part::Removed)` and
+  `ranges(Part::Added)`.
+- Outside a formula a number with its separators is one word, so `18,400`
+  against `18,500` marks the whole number, as in xldif and pptdif.
+- `describe_rest` quotes a value only when it has a space or a separator in
+  it.
+- A long label counts by its characters, not its bytes, and a gap may take
+  four times the work: with bytes, 800 rows with long Korean labels were
+  paired wrongly.
+- `fnv` is `dif_core::align::fnv`, and `Marker::new()` is
+  `Marker::default()`.
+
+The CLIs' modules are to follow as `crates/dif-cli`, starting from the ones
+here; the design is in xldif's `TODO.md`, "Carry over from docdif". What the
+other two still lack:
 
 `release_check.rs` came from pptdif `716fa69` in M5, and `upgrade.rs` and
 `http.rs` from `206b5c0`; the design is the same. Its tests that the request
