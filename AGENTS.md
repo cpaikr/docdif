@@ -41,9 +41,11 @@
   0/1/2. Add fields without removing old ones; a breaking change needs a new
   `metadata.contract`. Keep its shape aligned with `../xldif` and
   `../pptdif`.
-- Modules copied from pptdif (`package.rs`, `xml.rs`, `align.rs`,
-  `textdiff.rs`, `error.rs`) name their origin. When fixing one, check
-  whether pptdif and xldif need the same fix.
+- `package.rs`, `xml.rs`, `align.rs`, `textdiff.rs` and `error.rs` are local
+  copies from pptdif. The CLI is local too. Until the [migration](TODO.md#shared-modules),
+  check common fixes in both docdif and xldif's shared crates. For an affected
+  Word path, fix the local copy and add a synthetic Word regression here.
+  Check whether pptdif needs to update its pinned xldif revision.
 - A file-format fact is verified only after it has been observed in a
   Word-saved document. Until then, mark it as unverified in `TODO.md` and
   the code.
@@ -62,9 +64,13 @@
   `v<major>.<minor>.<patch>`, for a commit on `main`, matching the workspace
   version in `Cargo.toml`, the version authority. Never push a
   tag, create a release, or run that workflow as part of ordinary work.
-- To release: set the version in `Cargo.toml`, run
-  `cargo update --workspace` so `Cargo.lock` carries it, commit both to
-  `main`, then push the `v*` tag for that commit.
+- For an authorized release, set the version in `Cargo.toml`, run
+  `cargo update --workspace` and land both files on `main`. Confirm the
+  intended commit and version before the maintainer tags it. The release
+  runs [CI](.github/workflows/ci.yml) on that commit on Linux and Windows.
+  Both must pass along with the Windows archive build and smoke checks.
+  Publication stops if the tag changes. Retry transient failures on the
+  same revision. For code fixes, use a new version and tag.
 - Released docdifs upgrade themselves to the new archive by the rules they
   shipped with. Before changing the archive, the manifest, or `--version`,
   read PLAN.md, "Upgrade", "What later releases must keep".

@@ -11,6 +11,10 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    if: github.actor == 'sjunepark'
+    uses: ./.github/workflows/ci.yml
+
   build:
     if: github.actor == 'sjunepark'
     # Windows only: docdif is used beside Word. Other platforms build from
@@ -24,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0 # main's history, for the next step
       - name: The tag is a stable release of main
@@ -104,7 +109,7 @@ jobs:
           path: docdif-*.zip
 
   publish:
-    needs: build
+    needs: [verify, build]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # Only this job writes: it creates the release.
     permissions:
@@ -130,6 +135,7 @@ jobs:
             '{$version, $tag, sourceRevision: $rev, targets: .}' targets.jsonl > release-manifest.json
           jq . release-manifest.json
       - name: Create the release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -138,5 +144,14 @@ jobs:
         # an archive it lists. A failure deletes the draft. A re-run makes
         # its own, and fails if the tag's release is already published.
         run: |
+          # Resolve only refs/tags, even when a branch shares this name.
+          # A lightweight tag already points at a commit. Peel annotated tags.
+          object=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | .type + " " + .sha')
+          while [[ "$object" =~ ^tag[[:space:]]([0-9a-f]{40})$ ]]; do
+            object=$(gh api "repos/$GH_REPO/git/tags/${BASH_REMATCH[1]}" --jq '.object | .type + " " + .sha')
+          done
+          if [[ "$object" != "commit $GITHUB_SHA" ]]; then
+            echo "::error::The tag no longer identifies the tested commit"; exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
             docdif-*.zip release-manifest.json

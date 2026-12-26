@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   workflow_dispatch:
   # Never pull_request_target: untrusted code must not see a write token.
   pull_request:
@@ -11,8 +12,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.head.sha || github.sha }}
-  cancel-in-progress: true
+  # A tag has its own run. Only superseded checks on a branch or PR can be cancelled.
+  group: ${{ github.workflow }}-checks-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   check:
@@ -30,6 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Set up Rust 1.89
         run: rustup toolchain install 1.89.0 --profile minimal --component clippy,rustfmt
