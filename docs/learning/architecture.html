@@ -1,0 +1,701 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="How docdif compares Word documents. Trace an invented clause from tracked changes and list numbering through paragraph alignment to JSON and the offline HTML report.">
+<meta name="docdif-architecture-lesson" content="f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a">
+<title>docdif | What happened to clause 1.2?</title>
+<style>
+:root{--ink:#252235;--muted:#575568;--paper:#fffcf7;--edge:#dbd7df;--pale:#f1efef;--accent:#903749;--night:#2c2941;--green:#2b6259;--rule:#9992a1;--round:8px;font-family:system-ui,sans-serif;color:var(--ink);background:var(--paper);font-variant-numeric:tabular-nums;scroll-padding-top:1.5rem}
+*{box-sizing:border-box}
+html,body,h1,h2,h3,p,ul,ol,dl,dd,figure,blockquote{margin:0}
+body{font-size:1.08rem;line-height:1.68;text-rendering:optimizeLegibility}
+body,code,kbd,samp,pre,input,button,output,svg,text,table,select,option,textarea{font-family:inherit}
+button,input,output,select{font-size:inherit;line-height:inherit;color:inherit;font-variant-numeric:inherit}
+button,select,input[type=range]{cursor:pointer}
+button,select{background:#fffefa;border:1px solid var(--rule);border-radius:5px;padding:.43rem .85rem;font-weight:620;min-height:44px}
+button:enabled:hover,select:hover{border-color:var(--accent);background:#fff2e2}
+button:disabled{color:#727a78;cursor:default;background:#f2f4f1;border-color:var(--edge)}
+a{color:var(--green);text-underline-offset:.21em;text-decoration-thickness:1px}
+a:hover{color:var(--accent)}
+:focus-visible{outline:3px solid #be4708;outline-offset:4px}
+summary{cursor:pointer;padding:.8rem 0;font-weight:650;line-height:1.4}
+summary:hover{color:var(--accent)}
+summary::marker{color:var(--accent)}
+strong,b{font-weight:690}
+code,kbd,samp{font-size:.95em;font-weight:620;letter-spacing:-.01em;overflow-wrap:anywhere}
+code{color:#194e4f}
+kbd{white-space:nowrap;border:1px solid var(--edge);border-bottom-width:2px;border-radius:.27em;line-height:1.5;background:#fff;padding:.04em .38em;font-size:.87em}
+svg{display:block;width:100%;max-width:100%;height:auto}
+svg text{font-weight:650;letter-spacing:.01em}
+[hidden],.js-only{display:none!important}
+.enhanced .js-only{display:flex!important}
+.skip{position:absolute;top:-6rem;left:1rem;background:white;padding:.75rem;z-index:50}
+.skip:focus{top:1rem}
+.wrap{width:min(1150px,91vw);margin-inline:auto}
+.mast,.brand,.scope,.reading-foot{display:flex;align-items:center;gap:.9rem}
+.mast{border-bottom:1px solid var(--ink);justify-content:space-between;min-height:4.7rem;gap:1rem}
+.brand{gap:.65rem;letter-spacing:-.055em;font-size:1.6rem;font-weight:735;line-height:1}
+.brand svg{width:2rem}
+.label,.eyebrow,.fig-number,.rail h2,.chapter-no,.stamp{font-size:.74rem;line-height:1.45;font-weight:740;letter-spacing:.105em;text-transform:uppercase}
+.mast .label{font-size:.71rem;color:var(--muted)}
+.intro{display:grid;grid-template-columns:minmax(0,1.19fr) minmax(0,1fr);gap:clamp(2rem,5vw,5.8rem);align-items:center;padding:clamp(2.15rem,5vw,4rem) 0 2.65rem}
+.eyebrow,.chapter-no,.fig-number{color:var(--accent)}
+h1,h2,h3{line-height:1.12;font-weight:700;letter-spacing:-.038em;text-wrap:balance}
+h1{font-size:clamp(2.75rem,4.5vw,3.7rem);letter-spacing:-.052em;line-height:1.05;margin:.8rem 0 1.25rem}
+.lede{font-size:clamp(1.12rem,1.5vw,1.28rem);line-height:1.54;max-width:45ch;color:#384449}
+.snapshot{font-size:.88rem;line-height:1.65;display:grid;gap:.45rem;margin-top:1.5rem;color:var(--muted)}
+.snapshot a{font-size:.91rem;font-weight:590;overflow-wrap:anywhere}
+.scope{gap:.9rem;flex-wrap:wrap}
+.scope time{color:var(--ink);font-weight:680}
+.cover{background:var(--night);color:white;border-radius:var(--round);overflow:hidden}
+.cover svg{aspect-ratio:460/312}
+.cover figcaption{padding:.9rem 1.4rem 1.1rem;color:#ecf0ee;border-top:1px solid #5e576d;font-size:.93rem}
+.layout{display:grid;grid-template-columns:minmax(165px,1fr) minmax(0,810px);gap:clamp(2.25rem,6vw,5rem);max-width:1080px;margin:0 auto;border-top:1px solid var(--ink)}
+.rail{padding-top:2.85rem;align-self:start;position:sticky;top:0;max-height:100vh;overflow:auto;padding-bottom:1rem}
+.rail h2{margin:0 0 .86rem;color:var(--muted)}
+.rail ol{padding:0;list-style:none;counter-reset:chapter}
+.rail li{counter-increment:chapter}
+.rail a{color:var(--muted);text-decoration:none;display:grid;grid-template-columns:1.95rem auto;align-items:baseline;line-height:1.4;font-size:.94rem;font-weight:560;padding:.62rem .3rem .62rem .22rem;border-bottom:1px solid var(--edge)}
+.rail a::before{content:counter(chapter,decimal-leading-zero);font-size:.75rem;color:#5c6c68}
+.rail a[aria-current],.rail a[aria-current]::before,.rail a:hover{color:var(--accent)}
+.rail a[aria-current]{font-weight:740;border-color:var(--accent)}
+.rail a:focus-visible{outline-offset:-2px}
+.rail .return{display:inline-block;border:none;padding-top:1.35rem;font-size:.84rem;text-decoration:underline}
+.rail .return::before{content:""}
+article,section,.intro>*,.duo>*,.map>*,.pair>*{min-width:0}
+section{padding:3.5rem 0 4rem;scroll-margin-top:1rem}
+section:first-child{padding-top:2.75rem}
+section+section{border-top:1px solid var(--rule)}
+article p,article ul:not(.refs),article ol:not(.refs),article h2,article h3{max-width:69ch}
+article p,article li{overflow-wrap:anywhere;text-wrap:pretty}
+article p+p,article li+li,article details+p,article details+h3{margin-top:1rem}
+article h2{font-size:clamp(1.98rem,3.1vw,2.63rem);letter-spacing:-.044em;margin:.5rem 0 1.25rem}
+article h3{font-size:1.38rem;line-height:1.25;letter-spacing:-.022em;margin:2.25rem 0 .7rem}
+article ul,article ol{padding:0 0 0 1.3rem;margin:.9rem 0}
+article li::marker{color:var(--accent);font-weight:700}
+article .lead{font-size:1.17rem;line-height:1.62}
+article figure{margin:1.65rem 0 1.8rem}
+article figure h3{margin:.45rem 0 .9rem;font-size:1.24rem}
+figcaption,.fine{font-size:.91rem;line-height:1.56;color:var(--muted);text-wrap:pretty}
+article figcaption{margin-top:.75rem;max-width:86ch}
+.paper,.slate,.under,.sheet{padding:clamp(1rem,3vw,1.6rem);border-radius:var(--round);overflow-wrap:anywhere}
+.paper{background:#f5f1ef;border:1px solid #dfd9dc}
+.sheet{border:1px solid #c7cfcb;background:#fff}
+.slate{background:var(--night);color:#f9faf7}
+.slate .fig-number{color:#ffcf96}
+.slate code{color:#bce8df}
+figcaption strong{font-weight:660;color:var(--ink)}
+.under{background:#f7eee2;border:1px solid #eed7c4;border-left:4px solid #bf561a}
+.note,.question{font-size:1rem;line-height:1.56;margin:1.5rem 0}
+.question{background:#faf0df;border-top:2px solid var(--accent);padding:.95rem 1.25rem .3rem}
+.question summary{font-weight:610;color:var(--accent);padding:.7rem 0}
+.question p:last-child{padding-bottom:.85rem}
+.sources{font-size:.91rem;line-height:1.6;color:var(--muted);margin-top:1.7rem;border-top:1px solid var(--edge);border-bottom:1px solid var(--edge);padding:0 .3rem}
+.sources summary{color:var(--green)}
+.sources .refs{margin:.2rem 0 1rem;list-style:none;padding:0 0 0 1rem}
+.refs li+li{margin-top:.58rem}
+.refs a{font-weight:640}
+pre{font-family:inherit;font-size:.97rem;line-height:1.6;font-weight:520;margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.slate .fine{color:#e5ddea}
+.cmd{margin:1.35rem 0 1.2rem;padding:1rem 1.25rem;background:var(--night);color:#fff;border-radius:6px}
+.cmd b{color:#f3cb94}
+.map{display:grid;grid-template-columns:minmax(0,1fr) minmax(7.6rem,.5fr) minmax(0,1fr);gap:.68rem .8rem;align-items:stretch;margin:1.2rem 0 .65rem}
+.node{border:1px solid var(--edge);padding:.95rem 1rem;background:var(--paper);border-radius:5px;color:var(--ink);font-size:.96rem;line-height:1.46}
+.node h3{font-size:1.12rem;margin:.2rem 0 .42rem}
+.node p+p{border-top:1px solid var(--edge);padding-top:.55rem;margin-top:.65rem}
+.node.outside{background:transparent;color:white;border-color:#9c96af}
+.node.outside code{color:#c0ece8}
+.node .label{color:var(--green);letter-spacing:.06em}
+.node.outside .label{color:#ffcf96}
+.node code{color:#194e4f}
+.transfer{display:flex;flex-direction:column;gap:.6rem;align-items:center;align-self:center;text-align:center;font-size:.86rem;font-weight:620;line-height:1.35;color:#f3cb94}
+.transfer span{width:100%}
+.transfer span::after,.transfer span+span::before{display:block;content:"⟶";font-weight:500;font-size:1.65rem;line-height:1.05}
+.transfer span+span::after{display:none}
+.transfer span+span::before{content:"⟵"}
+.leftport,.rightport{font-size:.91rem;align-self:end;line-height:1.43;text-align:center;color:#e5ddea}
+.leftport{grid-column:1}.rightport{grid-column:3}
+.leftport b,.rightport b{color:#f3cb94;font-size:1.1em}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:1rem 1.5rem}
+.duo>div+div{border-left:1px solid var(--edge);padding-left:1.4rem}
+.duo p,.node p{font-size:.96rem;line-height:1.55}
+.sum{font-size:clamp(1.35rem,3vw,2rem);font-weight:660;line-height:1.35;letter-spacing:-.035em;margin:.5rem 0}
+.sum em{color:var(--accent);font-style:normal}
+.readout{padding:.85rem 1rem;border-left:3px solid var(--green);background:#fff;margin:.9rem 0 0;line-height:1.5;font-size:.98rem}
+.controls{display:flex;align-items:center;gap:.55rem 1rem;flex-wrap:wrap;font-size:.94rem;font-weight:600;margin:1rem 0 1.25rem}
+.controls label{display:flex;gap:.55rem;align-items:center;flex-wrap:wrap}
+.controls label select{padding-inline:.55rem}
+.controls input[type=range]{accent-color:var(--green);min-width:5rem;flex:1}
+input[type=checkbox]{width:1.12rem;height:1.12rem;accent-color:var(--green);cursor:pointer;margin:0}
+.flow{display:grid;grid-template-columns:minmax(0,1fr) min-content minmax(0,1fr);align-items:center;gap:1rem}
+.flow .arr{font-size:1.85rem;color:var(--accent)}
+.flow .arr::after{content:"⟶"}
+.xml{background:#fff;border:1px solid var(--edge);padding:1rem;border-radius:4px;line-height:1.8;font-size:.97rem}
+.xml em{font-weight:720;color:#8f3711;background:#fff2d8;font-style:normal}
+.row{display:flex;justify-content:space-between;align-items:baseline;gap:.6rem;font-size:.98rem;padding:.65rem 0;border-bottom:1px solid var(--edge);line-height:1.4}
+.row b{color:var(--green);text-align:right}
+.report{margin:.95rem 0 .12rem;font-size:.98rem;font-weight:600}
+table{border-collapse:collapse;font-size:1rem;line-height:1.45;text-align:left;width:100%;table-layout:fixed}
+th,td{padding:.62rem .5rem;border-bottom:1px solid var(--edge);vertical-align:top;overflow-wrap:anywhere}
+th{font-weight:650}
+thead th{border-bottom:1px solid var(--rule);color:#43405a}
+table.rates{font-size:1.04rem;line-height:1.5}
+.rates td,.rates th:not(:first-child){text-align:right}
+.rates td{font-weight:630}
+.rates td:empty{background:repeating-linear-gradient(135deg,transparent,transparent 6px,#e8efec 6px,#e8efec 8px)}
+.rates th[scope=row]{font-weight:500}
+.mini{font-size:.94rem}
+details pre{margin:.5rem 0 1rem}
+.split-flow{display:grid;grid-template-columns:1fr 1fr 1fr;gap:1rem;margin-top:1.1rem}
+.split-flow div{border-top:2px solid var(--green);padding-top:.7rem;font-size:.95rem;line-height:1.5}
+.split-flow div b{display:block;margin-bottom:.4rem;font-size:1.05rem}
+.reading-foot{padding:1.65rem 0 2.1rem;justify-content:space-between;gap:1rem;border-top:1px solid var(--ink);font-size:.93rem;color:var(--muted)}
+.reading-foot a{white-space:nowrap}
+@media(max-width:1020px){.layout{display:block;max-width:800px}.rail{position:static;padding:1.5rem 0;border-bottom:1px solid var(--rule);max-height:none}.rail ol{display:grid;grid-template-columns:repeat(3,1fr);gap:.2rem 1rem}.rail .return{display:none}.rail a{border:0}.rail h2{margin-bottom:.3rem}.intro{gap:1.65rem}.intro h1{font-size:clamp(2.3rem,4.9vw,3rem)}.snapshot a{font-size:.82rem}}
+.map .node code{color:#37485a}
+.map .outside code{color:#d0eee2}
+.cmd{font-size:1rem;font-weight:515}
+del,ins{padding:.04em .14em;border-radius:.16em;text-decoration-thickness:2px}
+del{background:#faddde;color:#802436}
+ins{background:#d9efe6;color:#154f43;text-underline-offset:.15em}
+.pairs{font-size:1rem;line-height:1.45;margin:.9rem 0 1rem}
+.pair{display:grid;grid-template-columns:minmax(0,1fr) 6.2rem minmax(0,1fr);gap:.45rem;border-top:1px solid var(--edge)}
+.pair:last-child{border-bottom:1px solid var(--edge)}
+.pair>div{padding:.76rem .6rem}
+.pair .status{font-weight:650;font-size:.83rem;text-align:center;display:grid;place-content:center;line-height:1.4;color:var(--muted)}
+.pair .status small{font-weight:510;font-size:.82rem}
+.pair .side small{display:block;letter-spacing:.02em;font-weight:650;font-size:.78rem;line-height:1.5;color:var(--muted);margin-bottom:.2rem}
+.pair .gap{background:repeating-linear-gradient(135deg,transparent,transparent 5px,#ece9ec 5px,#ece9ec 7px);display:grid;place-content:center;font-size:.93rem;color:var(--muted)}
+.pair.dif .side:not(.gap):first-child{background:#fff1f0;border-left:3px solid #a84759}
+.pair.dif .side:last-child{background:#edf8f1;border-right:3px solid #357466}
+.pair.dif .status{color:#78304b}
+.pair.cut .status{color:var(--accent);text-decoration:underline dotted;text-underline-offset:3px}
+.pair .auto{border-bottom:2px dotted currentColor}
+.pair-head{display:flex;justify-content:space-between;gap:1rem;padding:.65rem .63rem;background:#302d41;color:white;font-size:.87rem;letter-spacing:.03em;font-weight:650}
+.controls{gap:.5rem;margin:.85rem 0 1rem}
+.controls label{font-size:.92rem;line-height:1.4;cursor:pointer;background:#fff;padding:.62rem .8rem;border:1px solid var(--edge);border-radius:4px;min-height:46px}
+.controls label:hover{border-color:var(--rule)}
+.controls label:has(input:checked){border-color:#385d54;background:#e3f2ea}
+.controls input{margin:0;width:1.15rem;height:1.15rem;accent-color:#23564e}
+.readout{background:#f2efed;border-color:#6e5772;padding:.95rem 1rem;margin-top:1rem;color:var(--ink)}
+.readout .ids,.readout .mini{margin-top:.5rem;font-size:.93rem}
+.readout .ids{font-weight:610;color:#734054}
+.count{font-weight:680}
+.rate-note{font-size:.93rem;line-height:1.5;margin-top:.65rem;color:var(--muted)}
+.book{border-top:1px solid var(--rule);margin:1.1rem 0 0}
+.book>div{display:grid;grid-template-columns:minmax(0,1fr) 1.3fr;gap:1rem;padding:.65rem .25rem;border-bottom:1px solid var(--edge);font-size:.98rem;line-height:1.53}
+.book code{font-size:.97rem;font-weight:635;min-width:0}
+.tag{font-size:.77rem;color:var(--muted);font-weight:680}
+.token-line{display:flex;flex-wrap:wrap;gap:.3rem;margin:.5rem 0 .9rem;align-items:center;font-size:1rem;line-height:1.5}
+.token-line span{border:1px solid #c4d6d1;padding:.18rem .45rem;border-radius:3px;background:#e4f4ec;color:#184e43}
+.token-line .exclusive{border-style:dashed;border-color:var(--accent);background:#fff3e7;color:#7f3040}
+.tile-count{display:flex;flex-wrap:wrap;gap:.35rem 1rem;justify-content:space-between;border-top:1px solid var(--rule);margin-top:1.15rem;padding-top:.8rem}
+.tile-count strong{font-size:1.25rem}
+.zip .fig-number{margin-bottom:.65rem}
+.proof{background:#fff;border:1px solid var(--edge);border-radius:5px;display:grid;grid-template-columns:minmax(0,1fr) max-content max-content;gap:.25rem;font-size:1rem;line-height:1.5;padding:.7rem .85rem}
+.proof .num{font-weight:610;text-align:center;padding:.2rem .45rem;border-bottom:1px solid var(--edge)}
+.proof span{padding-block:.2rem}
+.proof .header{font-weight:650;font-size:.89rem;color:var(--muted)}
+.proof .changed{background:#fff1d7;font-weight:680}
+.proof .new{background:#e6f2e9}
+.doc-side{background:#fff;border:1px solid var(--edge);border-radius:4px;padding:.9rem 1rem}
+.doc-side+.doc-side{padding-left:1rem!important}
+.doc-side .label{color:var(--muted)}
+.doc-side .pg{font-size:.9rem;color:var(--muted);margin-top:.7rem}
+.doc-side table{margin-top:.6rem;font-size:.96rem}
+.doc-side td,.doc-side th{padding:.46rem .25rem}
+.doc-side .spot{background:#fcf1db;border-bottom:1px dashed #9b6531;font-weight:650}
+.slab{display:flex;flex-wrap:wrap;gap:1.5rem;justify-content:space-between;align-items:center;padding:.55rem .08rem;margin-bottom:.25rem}
+.slab strong{font-size:1.14rem}
+.align-choice{font-size:.96rem;color:#454050}
+@media(max-width:780px){.wrap{width:min(90vw,665px)}.intro{grid-template-columns:1fr;padding:2rem 0;gap:1.4rem}.intro h1{font-size:clamp(2.2rem,7.8vw,3.25rem)}.cover{width:min(100%,510px);justify-self:center}.rail ol{grid-template-columns:1fr 1fr}.mast{min-height:4rem}.snapshot{margin-top:1rem}.rail a{padding:.45rem 0}.layout section{padding:2.5rem 0 2.8rem}.map{grid-template-columns:minmax(0,1fr) minmax(5rem,.43fr) minmax(0,1fr)}}
+@media(max-width:655px){body{font-size:1.02rem}.mast .label{font-size:.64rem;letter-spacing:.09em;text-align:right}.brand{font-size:1.42rem}.brand svg{width:1.75rem}.intro{gap:1.25rem}.intro h1{letter-spacing:-.046em}.lede{font-size:1.1rem}.snapshot{font-size:.83rem}.paper,.slate,.sheet,.under{padding:1rem}.cover figcaption{font-size:.86rem;padding:.8rem 1rem 1rem}.rail a{font-size:.9rem;grid-template-columns:1.65rem auto}.rail ol{gap:.28rem .65rem}article h2{font-size:1.95rem}article .lead{font-size:1.11rem}.sources .refs{padding-left:.3rem}.reading-foot{align-items:start}.question{padding:1rem .95rem .3rem}.duo,.flow,.split-flow{grid-template-columns:1fr}.duo>div+div:not(.doc-side){border-left:0;border-top:1px solid var(--edge);padding:1rem 0 0}.map{display:flex;flex-direction:column;gap:.7rem}.transfer{flex-direction:row;gap:3rem}.transfer span::after{content:"↓"}.transfer span+span::before{content:"↑"}.leftport,.rightport{text-align:left;align-self:start}.flow .arr{text-align:center;line-height:1}.flow .arr::after{content:"↓"}.controls{gap:.55rem}.controls label{flex:1 1 100%}.book>div{grid-template-columns:1fr;gap:.25rem}.pair{grid-template-columns:1fr;gap:.2rem;padding:.5rem 0}.pair .status{display:flex;align-items:baseline;gap:.5rem;justify-content:flex-start;text-align:left;padding:.25rem 0;order:-1}.pair .side{padding:.55rem .6rem}.pair .gap{place-content:start;line-height:1.35}.pair .side small{font-size:.81rem}.pair-head{display:none}.pairs{margin-top:.5rem}.slab{gap:.2rem}.proof{font-size:.94rem;padding:.6rem}.proof .header{font-size:.81rem}.proof .num{padding:.2rem .3rem}.duo .doc-side+.doc-side{border:1px solid var(--edge)}.doc-side td,.doc-side th{font-size:.92rem}}
+@media(max-width:400px){.intro h1{font-size:2.08rem}.rail ol{column-gap:.55rem}.rail a{font-size:.82rem}.rail h2{font-size:.7rem}.scope{gap:.45rem}.paper,.slate,.sheet,.under{padding:.8rem}.brand{font-size:1.32rem}.mast .label{font-size:.62rem}pre,.cmd{font-size:.88rem}.controls label{padding:.55rem}.label,.eyebrow,.fig-number,.chapter-no{font-size:.7rem}.proof .header{font-size:.76rem}}
+@media print{body{font-size:10.5pt;background:white}.wrap{width:100%}.intro{grid-template-columns:1.25fr 1fr}.intro h1{font-size:26pt}.rail,.skip,.js-only,.enhanced .js-only,.return,.reading-foot a{display:none!important}.layout{display:block}.layout section{padding:1.4rem 0}.paper,.slate,.sheet,.cover,.question,.pair,.pair-head{print-color-adjust:exact;-webkit-print-color-adjust:exact}h1,h2,h3,.chapter-no,summary{break-after:avoid}figure,table,.question{break-inside:avoid}a{color:inherit}.sources{font-size:9pt}.sources li{break-inside:avoid}}
+</style>
+</head>
+<body>
+<a class="skip" href="#map">Skip to the lesson</a>
+<div class="wrap">
+<header>
+  <div class="mast">
+    <div class="brand"><svg aria-hidden="true" viewBox="0 0 32 32"><path d="M2 4h11v24H2zm17 0h11v24H19z" fill="#2c2941"/><path stroke="#fffcf7" stroke-width="2.6" d="M4 11h7m-7 5h5m11-5h8m-8 5h8m-8 5h7"/></svg>docdif</div>
+    <span class="label">Architecture guide &nbsp; / &nbsp; Rust</span>
+  </div>
+  <div class="intro">
+    <div>
+      <div class="eyebrow">Comparing Word documents</div>
+      <h1>What happened to clause 1.2?</h1>
+      <p class="lede">A new instruction takes the number 1.2. The old clause now says 45 days instead of 30. How does docdif find the right sentence and tell those edits apart?</p>
+      <div class="snapshot">
+        <div class="scope"><time datetime="2026-12-24">24 December 2026</time><span>Word reader, comparison and reports</span></div>
+        <a href="https://github.com/cpaikr/docdif/commit/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a" aria-label="Open the pinned docdif commit f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a">f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a</a>
+        <span>This guide covers the Rust library and CLI at that commit. Later changes are outside the lesson.</span>
+      </div>
+    </div>
+    <figure class="cover">
+      <svg role="img" viewBox="0 0 460 312" aria-labelledby="cover-title cover-desc">
+        <title id="cover-title">Where the return deadline went</title>
+        <desc id="cover-desc">The revised draft adds a photography clause at 1.2. The original return clause becomes 1.3 with a new deadline. The former last clause becomes 1.4 without changing its text.</desc>
+        <defs><pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle r=".8" cx="4" cy="4" fill="#675e80"/></pattern></defs>
+        <rect width="460" height="312" fill="url(#dots)"/>
+        <g font-size="17" fill="#fffcf7"><text x="27" y="38">Base</text><text x="266" y="38">Other</text></g>
+        <g fill="#fffcf7">
+          <rect x="24" y="54" width="171" height="48" rx="4"/><rect x="265" y="54" width="171" height="48" rx="4"/>
+          <rect x="24" y="115" width="171" height="48" rx="4" fill="#ffdfdc"/><rect x="265" y="115" width="171" height="48" rx="4" fill="#d8f2e6"/>
+          <rect x="24" y="176" width="171" height="48" rx="4"/><rect x="265" y="176" width="171" height="48" rx="4" fill="#d8f2e6"/>
+          <rect x="265" y="237" width="171" height="48" rx="4"/>
+        </g>
+        <path d="M195 78H265M195 200C230 200 230 261 265 261" stroke="#e5ddea" stroke-width="2" fill="none"/>
+        <path d="M195 139C230 139 230 200 262 200" stroke="#ffce8d" stroke-width="3.5" fill="none"/>
+        <path d="M253 193L263 200L253 207" stroke="#ffce8d" stroke-width="3" fill="none"/>
+        <g font-size="17.5" fill="#272436">
+          <text x="35" y="84">1.1</text><text x="79" y="84">Scan</text>
+          <text x="35" y="145">1.2</text><text x="79" y="145">30 days</text>
+          <text x="35" y="206">1.3</text><text x="79" y="206">Archive</text>
+          <text x="276" y="84">1.1</text><text x="320" y="84">Scan</text>
+          <text x="276" y="145">1.2</text><text x="320" y="145">Photograph</text>
+          <text x="276" y="206">1.3</text><text x="320" y="206">45 days</text>
+          <text x="276" y="267">1.4</text><text x="320" y="267">Archive</text>
+        </g>
+        <path d="M78 139h22" stroke-width="2.4" stroke="#92334b"/>
+        <path d="M319 211h23" stroke-width="2.4" stroke="#175342"/>
+        <path d="M221 136h14m-7-7v14" stroke="#b6eace" stroke-width="3.5"/>
+      </svg>
+      <figcaption>Read downward in each draft. The lines connect corresponding clauses. The new one has no partner.</figcaption>
+    </figure>
+  </div>
+</header>
+<main class="layout">
+<nav class="rail" aria-label="Chapters">
+  <h2>In this guide</h2>
+  <ol>
+    <li><a href="#map">One comparison</a></li>
+    <li><a href="#reader">Choosing a view</a></li>
+    <li><a href="#alignment">Pairing clauses</a></li>
+    <li><a href="#report">Reading the result</a></li>
+    <li><a href="#table">A column moves</a></li>
+    <li><a href="#limits">Limits and files</a></li>
+  </ol>
+  <a class="return" href="#top">Back to the opening</a>
+</nav>
+<article>
+<section id="map">
+  <div class="chapter-no">01 &nbsp; / &nbsp; The comparison</div>
+  <h2>How can two readers see the same edit?</h2>
+  <p class="lead">A reviewer wants two drafts side by side. A script wants a precise list of changes. Both start with a decision about which paragraphs belong together.</p>
+  <pre class="cmd"><b>docdif compare</b> base.docx other.docx --all</pre>
+  <p>Our invented drafts describe a crate return policy. In <code>other.docx</code>, an author added “Photograph cracked lids.” as ordinary text. They also used tracked changes to replace 30 with 45 in the next paragraph. The distinction will matter when we reject revisions.</p>
+  <figure aria-labelledby="fig1">
+    <div class="slate">
+      <div class="fig-number" id="fig1">01 &nbsp; / &nbsp; Inside the Rust executable</div>
+      <div class="map">
+        <div class="leftport">A person or agent supplies arguments ↓</div>
+        <div class="rightport">The reader opens both local files ↓</div>
+        <div class="node">
+          <div class="label">docdif-cli</div>
+          <h3>Process and output</h3>
+          <p><code>clap</code> parses paths, revision views and filters. The CLI owns stdout, exit status and writing files.</p>
+          <p><code>serde_json</code> encodes the result for the caller.</p>
+        </div>
+        <div class="transfer"><span>Paths and options</span><span>Comparison<br>or report</span></div>
+        <div class="node">
+          <div class="label">docdif</div>
+          <h3>Document rules</h3>
+          <p><code>docx::reader</code> creates two <code>Document</code> values. <code>diff::compare</code> pairs blocks and classifies changes.</p>
+          <p><code>html::render</code> draws those same pairs with their context.</p>
+        </div>
+        <div class="node outside">
+          <div class="label">Optional · GitHub</div>
+          <p>Release checks can fetch a manifest and cache release information locally.</p>
+        </div>
+        <div class="node outside" style="grid-column:3">
+          <div class="label">Tests · docdif-fixtures</div>
+          <p>The test crate builds synthetic ZIP packages. Its code stays out of the executable.</p>
+        </div>
+      </div>
+    </div>
+    <figcaption>Only the release path needs a remote service. A document comparison runs locally without starting Microsoft Word. The published agent skill describes how to invoke the CLI.</figcaption>
+  </figure>
+  <p>In JSON, <code>--all</code> adds a list of block pairings, including those with the same content. To make an HTML report, use <code>--format html -o review.html</code>. The library holds extra pairing information in memory so the report can keep the original reading order of both drafts.</p>
+  <details class="sources">
+    <summary>Source notes · Entry points, packages and future work</summary>
+    <ul class="refs">
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/Cargo.toml#L1-L25">The workspace</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/Cargo.toml#L10-L23">library dependencies</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/Cargo.toml#L10-L31">binary dependencies</a> separate test support from shipped code. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/lib.rs#L1-L20">The library root</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/mod.rs#L1-L12">Word modules</a> show the split.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/main.rs#L106-L151">Argument parsing and dispatch</a> call <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/commands.rs#L136-L230">the comparison branch</a>. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/ARCHITECTURE.md#L20-L25">The agent skill</a> provides operating guidance.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/TODO.md#L94-L118">A shared crate is planned</a>. At this commit the alignment engine still lives here, along with local copies of the package, XML, error and text comparison modules.</li>
+    </ul>
+  </details>
+</section>
+<section id="reader">
+  <div class="chapter-no">02 &nbsp; / &nbsp; From bytes to paragraphs</div>
+  <h2>Which version of “30 days” is in the file?</h2>
+  <p class="lead">Both versions are there. The reader resolves the tracked changes before it starts matching. By default it accepts them on each side.</p>
+  <figure aria-labelledby="fig2">
+    <div class="paper zip">
+      <div class="fig-number" id="fig2">02 &nbsp; / &nbsp; The six members of our other.docx</div>
+      <div class="book">
+        <div><code>_rels/.rels</code><span>Find the internal <code>officeDocument</code> relationship and follow it to the main part.</span></div>
+        <div><code>[Content_Types].xml</code><span>Check that the main part is a supported Word type.</span></div>
+        <div><code>word/document.xml</code><span>Read the five body paragraphs and revision containers.</span></div>
+        <div><code>word/_rels/document.xml.rels</code><span>Follow the main part’s relationships to its supporting parts.</span></div>
+        <div><code>word/styles.xml</code><span>Resolve the heading’s outline level and list membership.</span></div>
+        <div><code>word/numbering.xml</code><span>Look up the article and clause label patterns.</span></div>
+      </div>
+    </div>
+    <figcaption>These are the members of the synthetic package. Relationships tell the reader where to look. The <code>zip</code> crate opens members and <code>quick-xml</code> supplies a stream of XML events.</figcaption>
+  </figure>
+  <p>In paragraph 4, ordinary text runs supply “Return each crate within ” and “ days.” The two containers between them are a deletion (<code>w:del</code>) holding 30 and an insertion (<code>w:ins</code>) holding 45.</p>
+  <figure aria-labelledby="fig3">
+    <div class="sheet">
+      <div class="fig-number" id="fig3">03 &nbsp; / &nbsp; Two readings of paragraph 4</div>
+      <div class="duo" style="margin-top:1rem">
+        <div><h3>View::Accept</h3><p>Return each crate within <ins>45</ins> days.</p><p>Keep insertions and the destinations of tracked moves.</p></div>
+        <div><h3>View::Reject</h3><p>Return each crate within <b>30</b> days.</p><p>Keep deletions and the sources of tracked moves.</p></div>
+      </div>
+    </div>
+    <figcaption>In either view <code>Document.revisions</code> records two revision entries. <code>Paragraph.text</code> holds only one reading of the sentence. The photograph instruction survives in both views.</figcaption>
+  </figure>
+  <p><code>Document.body</code> is a <code>Vec&lt;Block&gt;</code>. A block is a paragraph or a table. A table cell owns more blocks. Footnotes, headers and footers have separate places in the document. A paragraph also keeps references to notes, pictures, fields and anchored text boxes. Resolving a deleted paragraph mark can even join two paragraphs before comparison.</p>
+  <h3>Where does 1.3 come from?</h3>
+  <p>The fixture’s <code>Heading2</code> style starts list 1 at level 0. Its pattern <code lang="ko">제%1조</code> produces <span lang="ko">제1조</span>, or Article 1. The clauses below use <code>numId = 1</code> and <code>ilvl = 1</code>. The pattern <code>%1.%2</code> combines the article and clause counters.</p>
+  <figure aria-labelledby="fig4">
+    <div class="paper">
+      <div class="fig-number" id="fig4">04 &nbsp; / &nbsp; Counting the selected paragraphs</div>
+      <div class="proof" role="img" aria-label="The scan instruction remains 1.1. Photograph is new at 1.2. Return changes from 1.2 to 1.3. Archive changes from 1.3 to 1.4." style="margin-top:.9rem">
+        <span class="header">Instruction</span><span class="header num">Base</span><span class="header num">Other</span>
+        <span>Scan</span><span class="num">1.1</span><span class="num">1.1</span>
+        <span>Photograph</span><span class="num">—</span><span class="num new">1.2</span>
+        <span>Return</span><span class="num">1.2</span><span class="num changed">1.3</span>
+        <span>Archive</span><span class="num">1.3</span><span class="num changed">1.4</span>
+      </div>
+    </div>
+    <figcaption>Two later labels change because the extra paragraph advances the same counter. Its current value belongs to a particular list and level in that document.</figcaption>
+  </figure>
+  <p><code>Definitions::number</code> runs after reading the view. <code>Counter::advance</code> looks up the list’s shared counter, starts or increments the selected level and resets lower levels according to their rules. The resulting <code>Numbering</code> keeps the rendered label alongside the level, format, run and starting rules. That extra state helps distinguish a restart from routine renumbering.</p>
+  <details class="sources">
+    <summary>Source notes · Real reader, invented data</summary>
+    <ul class="refs">
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L103-L158">Package entry and relationships</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L169-L217">body and linked parts</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L225-L268">Document assembly</a> show when numbering happens. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/model.rs#L33-L53">Document</a> owns <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/model.rs#L202-L243">the blocks and paragraph fields</a>.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L764-L783">The keep rule</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L1495-L1516">revision containers</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L1577-L1598">text accumulation</a> explain both views. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L1106-L1131">Paragraph joins</a> can affect even the number of blocks.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-fixtures/src/lib.rs#L666-L706">List fixtures</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-fixtures/src/lib.rs#L734-L742">the numbered-document builder</a> supply these patterns. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/numbering.rs#L311-L326">Story counters</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/numbering.rs#L544-L574">label assignment</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/numbering.rs#L577-L629">counter updates</a> populate <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/model.rs#L264-L319">Numbering</a>.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/TODO.md#L164-L212">Evidence from Word-saved examples</a> distinguishes observed Word behavior from synthetic cases. This chapter describes how docdif reads our invented example.</li>
+    </ul>
+  </details>
+</section>
+<section id="alignment">
+  <div class="chapter-no">03 &nbsp; / &nbsp; Finding the counterpart</div>
+  <h2>Why do paragraphs 3 and 4 pair?</h2>
+  <p class="lead">A paragraph’s position is a useful address. After an insertion it becomes a poor way to identify the same thought in two drafts.</p>
+  <p>For content alignment, the comparator converts each nonblank body block into an <code>align::Item</code>. A paragraph carries a sorted collection of word hashes, a shape derived from its outline level and an optional heading key. Our return clause has no heading key. Its computed list label never enters the word collection.</p>
+  <p>The heading and scan instruction agree at the start. The archive instruction agrees at the end. Once these anchors are in place, the gap has one base paragraph and two possible partners.</p>
+  <figure aria-labelledby="fig5">
+    <div class="sheet">
+      <div class="fig-number" id="fig5">05 &nbsp; / &nbsp; The two candidates for base paragraph 3</div>
+      <h3>Compare words before marking changes</h3>
+      <div class="tag">Base · 3</div>
+      <div class="token-line"><span>return</span><span>each</span><span>crate</span><span>within</span><span class="exclusive">30</span><span>days.</span></div>
+      <div class="tag">Other · 3 &nbsp; / &nbsp; No words in common</div>
+      <div class="token-line"><span class="exclusive">photograph</span><span class="exclusive">cracked</span><span class="exclusive">lids.</span></div>
+      <div class="tag">Other · 4 &nbsp; / &nbsp; Five words in common</div>
+      <div class="token-line"><span>return</span><span>each</span><span>crate</span><span>within</span><span class="exclusive">45</span><span>days.</span></div>
+      <div class="tile-count"><span>Shared ÷ union</span><strong>5 ÷ (6 + 6 − 5) ≈ 0.714</strong></div>
+    </div>
+    <figcaption>Dashed boxes mark unmatched words. This diagram preserves reading order for clarity. The implementation lowercases whitespace-separated words and sorts their hashes, retaining duplicates.</figcaption>
+  </figure>
+  <p>The score is multiset Jaccard similarity. A score of 0.714 clears the 0.5 threshold, while the photograph instruction scores zero. If both blocks carry heading keys, the algorithm averages word similarity with key similarity. It strips a recognized typed number from a heading key, but that number still belongs to the exact text.</p>
+  <p>In larger gaps a weighted longest common subsequence picks the highest total score among pairs that stay in order. Each step can skip either side or take a qualifying pair. This limits the search to the gaps the anchors leave. Equal-sized leftovers with matching shapes and some shared evidence can still pair by position.</p>
+  <h3>Is a shifted paragraph a move?</h3>
+  <p>No move occurred here. The other-side positions of the matched paragraphs are 1, 2, 4, 5, still increasing. The comparator can recover exact moves and try unmatched body blocks by similarity outside the original order. It generally avoids matching repeated boilerplate this way. Pairs outside the longest increasing sequence count as moves. A fixed input ordering resolves ties before translating the result back to the requested sides.</p>
+  <details class="sources">
+    <summary>Source notes · Scoring, anchors and moves</summary>
+    <ul class="refs">
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L860-L900">Side construction</a> records locations. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L911-L927">Heading normalization</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L982-L1014">block_item</a> build <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L85-L114">the comparison descriptors</a>. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L150-L162">FNV-1a</a> supplies deterministic hashes.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L123-L135">Alignment passes</a> start with <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L181-L234">common ends and unique candidates</a>. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L63-L73">The threshold and budgets</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L491-L515">similarity score</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L579-L626">gap selection</a> explain the calculation.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1041-L1085">Fixed orientation and move classification</a> call <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1087-L1139">twin checks and greedy matching</a>. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/tests/compare.rs#L80-L108">The moved-and-edited test</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/tests/compare.rs#L370-L409">the boilerplate test</a> cover different outcomes.</li>
+    </ul>
+  </details>
+</section>
+<section id="report">
+  <div class="chapter-no">04 &nbsp; / &nbsp; Reading the changes</div>
+  <h2>What exactly changed?</h2>
+  <p class="lead">The original run lists one paragraph insertion and one text edit. It also counts two computed label changes. Those counts overlap because the return clause has both a new deadline and a new label.</p>
+  <figure aria-labelledby="fig6">
+    <div class="sheet">
+      <div class="fig-number" id="fig6">06 &nbsp; / &nbsp; Replay the comparison</div>
+      <div class="controls js-only" role="group" aria-label="Comparison settings">
+        <label><input id="reject" type="checkbox">Reject other revisions</label>
+        <label><input id="position" type="checkbox">Pair by position</label>
+        <label><input id="filter" type="checkbox">List text edits only</label>
+        <button id="reset" type="button">Reset</button>
+      </div>
+      <pre class="cmd" id="command">docdif compare base.docx other.docx --all</pre>
+      <div class="pairs" aria-label="Report illustration">
+        <div class="pair-head"><span>Base · base.docx</span><span>Other · other.docx</span></div>
+        <div class="pair"><div class="side"><small>Base · p1</small><b lang="ko">제1조</b> Returns</div><div class="status">Same</div><div class="side"><small>Other · p1</small><b lang="ko">제1조</b> Returns</div></div>
+        <div class="pair"><div class="side"><small>Base · p2 · 1.1</small>Scan each crate on arrival.</div><div class="status">Same</div><div class="side"><small>Other · p2 · 1.1</small>Scan each crate on arrival.</div></div>
+        <div id="pairs">
+          <div class="pair dif"><div class="side gap">No base paragraph</div><div class="status">Added <small>data-c 0</small></div><div class="side"><small>Other · p3 · 1.2</small>Photograph cracked lids.</div></div>
+          <div class="pair dif"><div class="side"><small>Base · p3 · <span class="auto">1.2</span></small>Return each crate within <del>30</del> days.</div><div class="status">Text <small>data-c 1</small></div><div class="side"><small>Other · p4 · <span class="auto">1.3</span></small>Return each crate within <ins>45</ins> days.</div></div>
+          <div class="pair"><div class="side"><small>Base · p4 · <span class="auto">1.3</span></small>Archive every signed receipt.</div><div class="status">Same</div><div class="side"><small>Other · p5 · <span class="auto">1.4</span></small>Archive every signed receipt.</div></div>
+        </div>
+      </div>
+      <div class="readout" role="status" aria-atomic="true">
+        <div id="totals" class="count">2 listed · 0 omitted · 2 computed</div>
+        <div id="ids" class="ids">body:-:p3:paragraph · body:p3:p4:text</div>
+        <div id="why" class="mini">The return instruction stays paired. Its number and the archive number both advance.</div>
+      </div>
+    </div>
+    <figcaption>This simplified report uses results from the compiled CLI on synthetic DOCX files. The command shows how to obtain the JSON. Dots under a label indicate computed renumbering. The two top rows never change in this example.</figcaption>
+  </figure>
+  <p>Pair by position and the base deadline meets the photograph instruction. The archive clause meets the new deadline. The final archive paragraph looks new. Those three records follow from the pairing choice, even though the input files are identical to the original run.</p>
+  <div class="question">
+    <strong>Predict the filtered result</strong>
+    <p>Keep content alignment, reject the other draft’s tracked changes and list only text edits. Can zero listed changes mean different documents?</p>
+    <details><summary>Reveal the answer</summary><p>Yes. Rejection restores 30 days. The photograph clause survives, but its kind is <code>paragraph</code>. The filter omits it. JSON reports <code>listed = 0</code>, <code>omitted.paragraph = 1</code> and <code>summary.computed = 2</code>. The report labels the insertion <span lang="ko">표시 제외</span>, meaning excluded from display.</p></details>
+  </div>
+  <h3>What identifies a change?</h3>
+  <p><code>body:p3:p4:text</code> encodes the part, the two one-based paragraph positions and the kind. Each <code>Place</code> holds the text and label on its side. The heading path supplies context. The ID survives filtering because it uses positions within the documents. Changing the drafts again can change those positions.</p>
+  <p>Once paired, the two sentences compare exactly. A separate word comparison groups letters and digits, whitespace runs and individual punctuation. It finds <code>[25, 27)</code> on both sides, the UTF-16 range after “Return each crate within ”. The HTML wraps just <del>30</del> and <ins>45</ins>. Very short or unrelated strings may get a change with no word marks.</p>
+  <details class="sources">
+    <summary>Inspect the actual text change in the original JSON</summary>
+    <pre>{
+  "id": "body:p3:p4:text",
+  "kind": "text",
+  "status": "changed",
+  "heading": [
+    "제1조 Returns"
+  ],
+  "base": {
+    "paragraph": 3,
+    "label": "1.2",
+    "text": "Return each crate within 30 days."
+  },
+  "other": {
+    "paragraph": 4,
+    "label": "1.3",
+    "text": "Return each crate within 45 days."
+  },
+  "marks": {
+    "base": [
+      [
+        25,
+        27
+      ]
+    ],
+    "other": [
+      [
+        25,
+        27
+      ]
+    ]
+  }
+}</pre>
+  </details>
+  <h3>How does the report find the sentence?</h3>
+  <p>The comparator keeps a <code>Pairing</code> alongside <code>changes</code>. Its body lines locate the original blocks. A moved paragraph can appear on two lines, each pointing to the other via <code>twin</code>. The HTML renderer uses those lines and each change’s location. It never runs the comparison again.</p>
+  <p>The original insertion gets <code>data-c="0"</code>. The deadline gets <code>data-c="1"</code>. When only text edits are listed, the deadline becomes index 0 but keeps its ID. The report script selects every element tagged with the chosen index so that both sides light up together. In a generated report, <kbd>N</kbd> or <kbd>J</kbd> steps forward and <kbd>P</kbd> or <kbd>K</kbd> steps back.</p>
+  <details class="sources">
+    <summary>Source notes · Summary, marks and navigation</summary>
+    <ul class="refs">
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L367-L428">The comparison loop</a> feeds <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1238-L1286">paragraph classification</a>. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L629-L683">List restarts</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L694-L718">label differences</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L750-L780">the computed counter</a> explain why a text edit can coincide with renumbering. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/tests/compare.rs#L548-L583">Numbered clause tests</a> separate both effects.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L152-L228">Place and Change</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/textdiff.rs#L24-L36">UTF-16 marks</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/textdiff.rs#L58-L83">token boundaries</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/textdiff.rs#L191-L214">minimum shared text</a> explain the range. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/textdiff.rs#L287-L325">Mark tests</a> include non-ASCII characters.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L285-L336">Comparison and its private pairing data</a> distinguish <code>blocks</code> from the skipped <code>pairing</code> field. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L471-L505">Filtering</a> happens after the summary. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/html.rs#L1492-L1523">Rendering</a> uses those pairs. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/html.rs#L1099-L1125">Gutter buttons</a> carry the indices used by <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/html/report.js#L60-L84">selection</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/html/report.js#L118-L136">keyboard controls</a>.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/tests/html.rs#L58-L95">Reachability checks</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/tests/html.rs#L235-L273">omission checks</a> test that each listed edit is reachable and each exclusion is visible.</li>
+    </ul>
+  </details>
+</section>
+<section id="table">
+  <div class="chapter-no">05 &nbsp; / &nbsp; A second path</div>
+  <h2>What if a table column moves?</h2>
+  <p class="lead">A table is one body block. Once paired, it needs a second comparison inside it. Docdif matches columns before rows so a rearrangement can leave row identities intact.</p>
+  <p>Each column gets a key from its first cell and tokens from its contents. <code>ColumnNames</code> gives matched columns a common identifier. A row then describes each word together with its column identifier. This makes “West in Shelf” different from “West in Item” even when the physical columns change places.</p>
+  <figure aria-labelledby="fig7">
+    <div class="paper">
+      <div class="fig-number" id="fig7">07 &nbsp; / &nbsp; Two versions of a stock table</div>
+      <div class="controls js-only" role="group" aria-label="Change the second table and footer">
+        <label><input id="edit" type="checkbox" checked>Change 10 to 12</label>
+        <label><input id="shift" type="checkbox" checked>Move Qty to the right</label>
+        <label><input id="page" type="checkbox" checked>Refresh PAGE</label>
+      </div>
+      <div class="duo" style="margin-top:1rem">
+        <div class="doc-side">
+          <div class="label">Base · stock</div>
+          <table aria-label="Original stock table">
+            <thead><tr><th scope="col">Item</th><th scope="col" class="spot">Qty</th><th scope="col">Shelf</th></tr></thead>
+            <tbody><tr><th scope="row">Crate</th><td class="spot">10</td><td>West</td></tr><tr><th scope="row">Tub</th><td class="spot">15</td><td>North</td></tr></tbody>
+          </table>
+          <div class="pg">Footer · Page 3</div>
+        </div>
+        <div class="doc-side">
+          <div class="label">Other · recount</div>
+          <table id="stock" aria-label="Revised stock table">
+            <thead><tr><th scope="col">Item</th><th scope="col">Shelf</th><th scope="col" class="spot">Qty</th></tr></thead>
+            <tbody><tr><th scope="row">Crate</th><td>West</td><td class="spot">12</td></tr><tr><th scope="row">Tub</th><td>North</td><td class="spot">15</td></tr></tbody>
+          </table>
+          <div class="pg" id="footer-page">Footer · Page 4</div>
+        </div>
+      </div>
+      <div class="readout" role="status" aria-atomic="true">
+        <div class="count" id="stock-count">2 listed · 1 computed</div>
+        <div class="ids" id="stock-ids">onlyBase · body:t1:t1:c2-<br>onlyOther · body:t1:t1:c-3</div>
+        <div class="mini" id="stock-why">The Qty columns lack an exact match after the edit. The comparison reports one column on each side.</div>
+      </div>
+    </div>
+    <figcaption>The highlighted column is Qty. The footer below each table includes a saved PAGE field result. Updating that result alone adds one computed difference and leaves the table changes alone.</figcaption>
+  </figure>
+  <p><strong>Move only.</strong> The Qty column’s header and contents match exactly. It pairs as a move from column 2 to 3. <strong>Edit only.</strong> The columns stay aligned and one changed cell appears in row 2, column 2.</p>
+  <p><strong>Move and edit together.</strong> In this pair, Item and Shelf stay in order. The unmatched Qty columns have different tokens. Column matching skips the extra search for moved and edited body paragraphs. The result lists a removed column and an added column. A reviewer looking only for changed individual cells would miss the quantity edit.</p>
+  <p>The footer follows another rule. <code>Paragraph::content()</code> replaces a computed field’s cached result with its instruction. “Page 3” and “Page 4” can have identical comparison content even though their displayed text differs.</p>
+  <p>Other parts follow their own relationships. Footnotes can pair through references in matched paragraphs and cells. Headers and footers pair by section and slot, such as the first-page footer. Section setup compares by index. This is why changing a page margin and refreshing a page number can lead to different kinds of results.</p>
+  <details class="sources">
+    <summary>Source notes · Columns, rows and computed fields</summary>
+    <ul class="refs">
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-fixtures/src/lib.rs#L744-L756">Table fixtures</a> supply the simple grid. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1367-L1393">Column descriptors</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1395-L1442">column names and row descriptors</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1452-L1472">the two pairing calls</a> establish what can match. Notice <code>free = false</code> for both table calls.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L629-L656">Exact moves</a> require matching signatures. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1493-L1526">Column changes</a> precede <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1540-L1570">cell comparison</a>. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/tests/compare.rs#L169-L226">Cell and column tests</a> include a swapped pair.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/reader.rs#L84-L101">Known computed fields</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/model.rs#L480-L515">instruction substitution</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/tests/content.rs#L238-L250">footer tests</a> explain the separate counter. See also <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L1903-L1940">note references</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L2076-L2112">header and footer slots</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/diff.rs#L2135-L2156">page setup</a>.</li>
+    </ul>
+  </details>
+</section>
+<section id="limits">
+  <div class="chapter-no">06 &nbsp; / &nbsp; Limits and files</div>
+  <h2>What should a reviewer check next?</h2>
+  <p class="lead">Start with the two revision views, then read the warnings and omissions. A summary describes the parts docdif compared under those choices.</p>
+  <figure aria-labelledby="fig8">
+    <div class="paper">
+      <div class="fig-number" id="fig8">08 &nbsp; / &nbsp; Three ways to examine one draft</div>
+      <div class="book">
+        <div><code>docdif inspect other.docx</code><span>Count structure and tracked changes without listing the document’s text.</span></div>
+        <div><code>docdif revisions other.docx</code><span>See a deletion of 30 and an insertion of 45 in paragraph 4. The ordinary photograph clause has no tracked entry.</span></div>
+        <div><code>docdif compare other.docx other.docx --base-revisions reject</code><span>Compare rejected versus accepted text in the same file. Both sides contain the extra clause. The only change is <code>body:p4:p4:text</code>.</span></div>
+      </div>
+    </div>
+    <figcaption>To see the accepted sentence in context, <code>docdif text other.docx --paragraph 4</code> returns its heading, label and words.</figcaption>
+  </figure>
+  <h3>Three boundaries affect interpretation</h3>
+  <ul>
+    <li><strong>Coverage.</strong> This snapshot compares Word documents, including DOCX and DOCM. Some formatting can appear in the report without being compared. <code>not_compared</code> can name comments, charts, embedded objects or macros. Unknown list formats can produce <code>numbering_unknown</code>. PDF and HWPX detection helps identify mixed formats. Their readers are still planned.</li>
+    <li><strong>Work limits.</strong> Archive and XML readers cap input size, member count and nesting. Very large gaps can force alignment to search near the diagonal or pair by position. A warning called <code>alignment_fallback</code> flags a result that may have missed a better pairing.</li>
+    <li><strong>Output limits.</strong> The default JSON listing allows 500 changes. With <code>--limit 1</code> our first draft pair lists the insertion and reports one omitted text edit. HTML ignores this count limit but respects <code>--kind</code>. Long reports can abbreviate unchanged context.</li>
+  </ul>
+  <h3>What survives the process?</h3>
+  <p>The CLI writes one stdout document. JSON includes <code>metadata.contract = "1"</code>. Exit 0 signals a successful comparison, including one with changes. A command failure returns 1. An invocation the parser cannot understand returns 2.</p>
+  <p>With <code>-o</code>, stdout carries a summary and the destination. An HTML report holds the compared text and can include changed pictures. Its embedded CSS and JavaScript work offline. Treat the file with the same care as both drafts.</p>
+  <p>Writing to either input returns <code>output_exists</code>, even with <code>--force</code>. A new output is written beside its destination and moved into place. Replacing an existing report with <code>--force</code> writes in place to keep permissions. A write error triggers an attempt to restore the previous bytes. An interrupted process can leave a partial overwrite.</p>
+  <p>The in-memory pairing ends with the process. A separate release cache may persist after a successful JSON comparison. The optional manifest check uses no document content and can be disabled with <code>DOCDIF_NO_UPDATE_CHECK=1</code>. Only the explicit <code>upgrade</code> command can replace an archive installation.</p>
+  <details class="sources">
+    <summary>Source notes · Compatibility, safety and verification</summary>
+    <ul class="refs">
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/commands.rs#L95-L135">One-file commands</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/cli.rs#L236-L262">defaults</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/commands.rs#L150-L190">report options</a> establish the examples. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/commands.rs#L252-L264">File-format checks</a> use <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/format.rs#L43-L83">content detection</a>. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/model.rs#L902-L927">Reader warnings</a> name the coverage limits.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/package.rs#L21-L46">Archive limits</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/xml.rs#L114-L132">the nesting cap</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/align.rs#L32-L51">large-gap alternatives</a> bound the work. <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/html.rs#L48-L85">Report caps</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif/src/docx/html.rs#L1524-L1542">the embedded page policy</a> define the output.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/envelope.rs#L16-L69">Contract and failure statuses</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/commands.rs#L266-L354">identity checks and writes</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/tests/cli.rs#L738-L768">the HTML output test</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/tests/cli.rs#L782-L813">input protection tests</a> describe the process boundary.</li>
+      <li><a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/main.rs#L85-L104">Update eligibility</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/release_check.rs#L306-L335">cache and opt-out behavior</a>, <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/tests/release_check.rs#L266-L305">the request and cache test</a> <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/upgrade.rs#L313-L325">installation eligibility</a> and <a href="https://github.com/cpaikr/docdif/blob/f8cba9a7ea3e915b78a5f2ff4569f51577ddd19a/crates/docdif-cli/src/upgrade.rs#L508-L558">the upgrade command</a> cover the separate release path.</li>
+    </ul>
+  </details>
+</section>
+</article>
+</main>
+<footer class="reading-foot"><span>docdif · Word comparison · 24 December 2026</span><a href="#top">Back to top ↑</a></footer>
+</div>
+<script>
+(() => {
+  'use strict';
+  const get=id=>document.getElementById(id);
+  const checked=id=>get(id).checked;
+  const paragraphResults={"accept-content-all":{"summary":{"blocks":{"same":3,"changed":1,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1,"text":1},"computed":2},"listed":2,"omitted":{},"ids":["body:-:p3:paragraph","body:p3:p4:text"],"blocks":[[1,1,"same"],[2,2,"same"],[null,3,"onlyOther"],[3,4,"changed"],[4,5,"same"]]},"accept-content-text":{"summary":{"blocks":{"same":3,"changed":1,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1,"text":1},"computed":2},"listed":1,"omitted":{"paragraph":1},"ids":["body:p3:p4:text"],"blocks":[[1,1,"same"],[2,2,"same"],[null,3,"onlyOther"],[3,4,"changed"],[4,5,"same"]]},"accept-position-all":{"summary":{"blocks":{"same":2,"changed":2,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1,"text":2},"computed":0},"listed":3,"omitted":{},"ids":["body:p3:p3:text","body:p4:p4:text","body:-:p5:paragraph"],"blocks":[[1,1,"same"],[2,2,"same"],[3,3,"changed"],[4,4,"changed"],[null,5,"onlyOther"]]},"accept-position-text":{"summary":{"blocks":{"same":2,"changed":2,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1,"text":2},"computed":0},"listed":2,"omitted":{"paragraph":1},"ids":["body:p3:p3:text","body:p4:p4:text"],"blocks":[[1,1,"same"],[2,2,"same"],[3,3,"changed"],[4,4,"changed"],[null,5,"onlyOther"]]},"reject-content-all":{"summary":{"blocks":{"same":4,"changed":0,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1},"computed":2},"listed":1,"omitted":{},"ids":["body:-:p3:paragraph"],"blocks":[[1,1,"same"],[2,2,"same"],[null,3,"onlyOther"],[3,4,"same"],[4,5,"same"]]},"reject-content-text":{"summary":{"blocks":{"same":4,"changed":0,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1},"computed":2},"listed":0,"omitted":{"paragraph":1},"ids":[],"blocks":[[1,1,"same"],[2,2,"same"],[null,3,"onlyOther"],[3,4,"same"],[4,5,"same"]]},"reject-position-all":{"summary":{"blocks":{"same":2,"changed":2,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1,"text":2},"computed":0},"listed":3,"omitted":{},"ids":["body:p3:p3:text","body:p4:p4:text","body:-:p5:paragraph"],"blocks":[[1,1,"same"],[2,2,"same"],[3,3,"changed"],[4,4,"changed"],[null,5,"onlyOther"]]},"reject-position-text":{"summary":{"blocks":{"same":2,"changed":2,"onlyBase":0,"onlyOther":1,"moved":0},"changes":{"paragraph":1,"text":2},"computed":0},"listed":2,"omitted":{"paragraph":1},"ids":["body:p3:p3:text","body:p4:p4:text"],"blocks":[[1,1,"same"],[2,2,"same"],[3,3,"changed"],[4,4,"changed"],[null,5,"onlyOther"]]}};
+  const stockResults=[{"ids":[],"status":[],"computed":0},{"ids":["body:t1:t1:r2-2c2-2"],"status":["changed"],"computed":0},{"ids":["body:t1:t1:c2-3"],"status":["moved"],"computed":0},{"ids":["body:t1:t1:c2-","body:t1:t1:c-3"],"status":["onlyBase","onlyOther"],"computed":0},{"ids":[],"status":[],"computed":1},{"ids":["body:t1:t1:r2-2c2-2"],"status":["changed"],"computed":1},{"ids":["body:t1:t1:c2-3"],"status":["moved"],"computed":1},{"ids":["body:t1:t1:c2-","body:t1:t1:c-3"],"status":["onlyBase","onlyOther"],"computed":1}];
+  const text=(tag,content,css='')=>{
+    const el=document.createElement(tag);
+    el.textContent=content;
+    if(css)el.className=css;
+    return el;
+  };
+  function sentence(base,n,paired) {
+    if(!n) return text('div','No base paragraph','side gap');
+    const panel=text('div','','side');
+    const meta=text('small',(base?'Base':'Other')+' · p'+n+' · ');
+    meta.appendChild(text('span','1.'+(n-1),paired?'auto':''));
+    panel.appendChild(meta);
+    if(!base&&n===3) panel.append('Photograph cracked lids.');
+    else if(n===(base?4:5)) panel.append('Archive every signed receipt.');
+    else {
+      const days=base||checked('reject')?'30':'45';
+      const mark=paired&&!checked('reject');
+      panel.append('Return each crate within ',mark?text(base?'del':'ins',days):days,' days.');
+    }
+    return panel;
+  }
+  function compare() {
+    const rejected=checked('reject'), position=checked('position'), filter=checked('filter');
+    const key=[rejected?'reject':'accept',position?'position':'content',filter?'text':'all'].join('-');
+    const result=paragraphResults[key];
+    get('command').textContent='docdif compare base.docx other.docx --all'+(rejected?' --other-revisions reject':'')+(position?' --align position':'')+(filter?' --kind text':'');
+    const rows = get('pairs');
+    rows.replaceChildren();
+    for (const [a,b,status] of result.blocks.slice(2)) {
+      const id=a?'body:p'+a+':p'+b+':text':'body:-:p'+b+':paragraph';
+      const i=result.ids.indexOf(id), shown=i>=0, same=status==='same';
+      const row=text('div','',same?'pair':shown?'pair dif':'pair cut');
+      const mid=text('div',same?'Same':!shown?'Excluded':a?'Text':'Added','status');
+      if(shown)mid.appendChild(text('small','data-c '+i));
+      row.append(sentence(true,a,!position&&!!a),mid,sentence(false,b,!position&&!!a));
+      rows.appendChild(row);
+    }
+    const omitted=Object.values(result.omitted).reduce((sum,n)=>sum+n,0);
+    get('totals').textContent=result.listed+' listed · '+omitted+' omitted · '+result.summary.computed+' computed';
+    get('ids').textContent=result.ids.join(' · ')||'No listed IDs';
+    const explanation=position?'The photograph instruction pairs with the original deadline. The archive instruction now looks new.':rejected?'Both deadlines read 30 days. The added instruction still advances the clause numbers.':'The return instruction stays paired. Its number and the archive number both advance.';
+    get('why').textContent=explanation+(filter?' The paragraph change is filtered out.':'');
+  }
+  function compareStock() {
+    const edit=checked('edit'), shift=checked('shift'), page=checked('page');
+    const data=stockResults[Number(edit)+2*Number(shift)+4*Number(page)];
+    const qty=['Qty',edit?'12':'10','15'], shelf=['Shelf','West','North'];
+    Array.from(get('stock').rows).forEach((row,i)=>{
+      for(let k=1;k<=2;k++){
+        const active=k===(shift?2:1);
+        row.cells[k].textContent=(active?qty:shelf)[i];
+        row.cells[k].classList.toggle('spot',active);
+      }
+    });
+    get('footer-page').textContent='Footer · Page '+(page?'4':'3');
+    get('stock-count').textContent=data.ids.length+' listed · '+data.computed+' computed';
+    const ids=get('stock-ids');
+    ids.replaceChildren();
+    data.ids.forEach((id,i)=>ids.appendChild(text('div',data.status[i]+' · '+id)));
+    get('stock-why').textContent=[
+      'The two tables are identical.',
+      'The paired cells in row 2, column 2 hold 10 and 12.',
+      'The unchanged Qty column moves from column 2 to column 3.',
+      'The Qty columns lack an exact match after the edit. The comparison reports one column on each side.'
+    ][Number(edit)+2*Number(shift)];
+  }
+  for(const id of ['reject','position','filter']) get(id).addEventListener('change',compare);
+  for(const id of ['edit','shift','page']) get(id).addEventListener('change',compareStock);
+  get('reset').addEventListener('click',()=>{
+    for(const id of ['reject','position','filter']) get(id).checked=false;
+    compare();
+  });
+  compare();
+  compareStock();
+  document.documentElement.classList.add('enhanced');
+  const chapters = Array.from(document.querySelectorAll('article section'));
+  const nav = Array.from(document.querySelectorAll('.rail ol a'));
+  let current = -1;
+  function showChapter() {
+    let i=0;
+    chapters.forEach((chapter, idx) => { if(chapter.getBoundingClientRect().top<=window.innerHeight*.28) i=idx; });
+    if (i===current) return;
+    if (current>=0) nav[current].removeAttribute('aria-current');
+    current=i;
+    nav[i].setAttribute('aria-current','location');
+  }
+  window.addEventListener('scroll',showChapter,{passive:true});
+  window.addEventListener('resize',showChapter);
+  showChapter();
+})();
+</script>
+</body>
+</html>
